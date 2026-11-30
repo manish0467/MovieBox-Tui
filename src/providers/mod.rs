@@ -2,6 +2,7 @@ pub mod addons;
 pub mod bdix;
 pub mod dramachi;
 pub mod fourkhdhub;
+pub mod kotoplay;
 pub mod models;
 pub mod moviebox;
 pub mod toonplay;

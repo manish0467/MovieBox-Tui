@@ -18,14 +18,17 @@ pub enum ProviderKind {
     Dramachi,
     #[serde(rename = "toonplay")]
     ToonPlay,
+    #[serde(rename = "kotoplay")]
+    KotoPlay,
 }
 
 impl ProviderKind {
-    pub const ENABLED: [Self; 6] = [
+    pub const ENABLED: [Self; 7] = [
         Self::MovieBox,
         Self::FourKHdHub,
         Self::Dramachi,
         Self::ToonPlay,
+        Self::KotoPlay,
         Self::BdixCircleFtp,
         Self::BdixDhakaFlix,
     ];
@@ -39,6 +42,7 @@ impl ProviderKind {
             Self::Addons => "addons",
             Self::Dramachi => "dramachi",
             Self::ToonPlay => "toonplay",
+            Self::KotoPlay => "kotoplay",
         }
     }
 
@@ -51,6 +55,7 @@ impl ProviderKind {
             Self::Addons => "Addons",
             Self::Dramachi => "Dramachi",
             Self::ToonPlay => "ToonPlay",
+            Self::KotoPlay => "KotoPlay",
         }
     }
 
@@ -63,6 +68,7 @@ impl ProviderKind {
             "addons" | "addon" => Some(Self::Addons),
             "dramachi" => Some(Self::Dramachi),
             "toonplay" => Some(Self::ToonPlay),
+            "kotoplay" => Some(Self::KotoPlay),
             _ => None,
         }
     }
@@ -308,6 +314,7 @@ impl Release {
                 ProviderKind::Addons => "Addon",
                 ProviderKind::Dramachi => "Dramachi",
                 ProviderKind::ToonPlay => "ToonPlay",
+                ProviderKind::KotoPlay => "KotoPlay",
                 ProviderKind::MovieBox => "Direct",
             })
     }

@@ -197,6 +197,7 @@ impl App {
         state.fourkhdhub_enabled = config.fourkhdhub_enabled;
         state.dramachi_enabled = config.dramachi_enabled;
         state.toonplay_enabled = config.toonplay_enabled;
+        state.kotoplay_enabled = config.kotoplay_enabled;
         state.bdix_circleftp_enabled = config.bdix_circleftp_enabled;
         state.bdix_dhakaflix_enabled = config.bdix_dhakaflix_enabled;
         state.bdix_probed = config.bdix_probed;
@@ -367,6 +368,7 @@ impl App {
             fourkhdhub_enabled: self.state.fourkhdhub_enabled,
             dramachi_enabled: self.state.dramachi_enabled,
             toonplay_enabled: self.state.toonplay_enabled,
+            kotoplay_enabled: self.state.kotoplay_enabled,
             bdix_circleftp_enabled: self.state.bdix_circleftp_enabled,
             bdix_dhakaflix_enabled: self.state.bdix_dhakaflix_enabled,
             bdix_probed: self.state.bdix_probed,

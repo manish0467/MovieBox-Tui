@@ -10,6 +10,7 @@ MovieBox-TUI searches and streams media across multiple independent providers.
 | **4KHDHub** | High-bitrate 4K UHD and 1080p releases with fast CDN mirrors. |
 | **Dramachi** | Asian dramas and series catalog. |
 | **ToonPlay** | Anime and cartoon catalog (movies playable; series listed but playback pending). |
+| **KotoPlay** | Anime catalog (`kotoplay.to`), sub and dub, with English subtitles. Episodes play through MegaPlay (`megaplay.buzz`): the embed's player id, `getSourcesNew`, and an AES-256-CBC sealed HLS link; streams need `Referer: https://megaplay.buzz/`. A release's `resource_id` is `kotoplay:<embed link>`, so playback can resolve a fresh link and the subtitle call lists the server's tracks. |
 | **CircleFTP** | High-speed local BDIX mirror (Bangladesh ISPs). |
 | **DhakaFlix** | Local BDIX media indexer (Bangladesh ISPs). |
 | **Addons** | Community Stremio HTTP addons (Cinemeta catalog and streams). |
