@@ -7,21 +7,19 @@ use std::sync::Arc;
 use hickory_resolver::TokioResolver;
 #[cfg(not(target_os = "android"))]
 use hickory_resolver::config::{
-    CLOUDFLARE_IPS, GOOGLE_IPS, LookupIpStrategy, NameServerConfigGroup, QUAD9_IPS, ResolverConfig,
+    CLOUDFLARE, GOOGLE, LookupIpStrategy, NameServerConfig, QUAD9, ResolverConfig,
 };
 #[cfg(not(target_os = "android"))]
-use hickory_resolver::name_server::TokioConnectionProvider;
+use hickory_resolver::net::runtime::TokioRuntimeProvider;
 #[cfg(not(target_os = "android"))]
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 
-#[cfg(not(target_os = "android"))]
-const FALLBACK_DNS_PORT: u16 = 53;
 pub const DEFAULT_BROWSER_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36";
 pub const APP_HTTP_USER_AGENT: &str = concat!("MovieBox-Tui/", env!("CARGO_PKG_VERSION"));
 
 #[cfg(not(target_os = "android"))]
-static GLOBAL_RESOLVER: std::sync::LazyLock<Arc<TokioResolver>> =
-    std::sync::LazyLock::new(|| Arc::new(build_resolver()));
+static GLOBAL_RESOLVER: std::sync::LazyLock<Option<Arc<TokioResolver>>> =
+    std::sync::LazyLock::new(|| build_resolver().map(Arc::new));
 
 #[cfg(not(target_os = "android"))]
 #[derive(Debug, Default, Clone)]
@@ -36,45 +34,57 @@ impl FallbackResolver {
 
 #[cfg(not(target_os = "android"))]
 fn fallback_servers() -> Vec<std::net::IpAddr> {
-    let mut servers = Vec::with_capacity(CLOUDFLARE_IPS.len() + GOOGLE_IPS.len() + QUAD9_IPS.len());
-    servers.extend_from_slice(CLOUDFLARE_IPS);
-    servers.extend_from_slice(GOOGLE_IPS);
-    servers.extend_from_slice(QUAD9_IPS);
+    let mut servers = Vec::with_capacity(CLOUDFLARE.ips.len() + GOOGLE.ips.len() + QUAD9.ips.len());
+    servers.extend_from_slice(CLOUDFLARE.ips);
+    servers.extend_from_slice(GOOGLE.ips);
+    servers.extend_from_slice(QUAD9.ips);
     servers
 }
 
 #[cfg(not(target_os = "android"))]
 fn fallback_config() -> ResolverConfig {
-    ResolverConfig::from_parts(
-        None,
-        Vec::new(),
-        NameServerConfigGroup::from_ips_clear(&fallback_servers(), FALLBACK_DNS_PORT, true),
+    // Plain DNS (UDP, then TCP) on port 53 to each public server.
+    ResolverConfig::from_name_servers(
+        fallback_servers()
+            .into_iter()
+            .map(NameServerConfig::udp_and_tcp)
+            .collect(),
     )
 }
 
+/// The system resolver, or the public DNS fallback when the system configuration cannot be read or used.
+/// None only when neither can be built; lookups then fail with an error instead of panicking.
 #[cfg(not(target_os = "android"))]
-fn build_resolver() -> TokioResolver {
-    let mut builder = match TokioResolver::builder_tokio() {
-        Ok(builder) => builder,
-        Err(e) => {
-            log::warn!(
-                "system DNS resolver failed ({e}); falling back to public DNS (Cloudflare/Google/Quad9)"
-            );
-            TokioResolver::builder_with_config(
-                fallback_config(),
-                TokioConnectionProvider::default(),
-            )
+fn build_resolver() -> Option<TokioResolver> {
+    match TokioResolver::builder_tokio() {
+        Ok(mut builder) => {
+            builder.options_mut().ip_strategy = LookupIpStrategy::Ipv4AndIpv6;
+            match builder.build() {
+                Ok(resolver) => return Some(resolver),
+                Err(e) => log::warn!(
+                    "system DNS resolver failed ({e}); falling back to public DNS (Cloudflare/Google/Quad9)"
+                ),
+            }
         }
-    };
+        Err(e) => log::warn!(
+            "system DNS resolver failed ({e}); falling back to public DNS (Cloudflare/Google/Quad9)"
+        ),
+    }
+    let mut builder =
+        TokioResolver::builder_with_config(fallback_config(), TokioRuntimeProvider::default());
     builder.options_mut().ip_strategy = LookupIpStrategy::Ipv4AndIpv6;
-    builder.build()
+    builder
+        .build()
+        .map_err(|e| log::error!("public DNS fallback resolver failed: {e}"))
+        .ok()
 }
 
 #[cfg(not(target_os = "android"))]
 impl Resolve for FallbackResolver {
     fn resolve(&self, name: Name) -> Resolving {
-        let resolver = Arc::clone(&GLOBAL_RESOLVER);
+        let resolver = GLOBAL_RESOLVER.as_ref().map(Arc::clone);
         Box::pin(async move {
+            let resolver = resolver.ok_or("no DNS resolver could be built")?;
             let lookup = resolver.lookup_ip(name.as_str()).await?;
             let addrs: Addrs = Box::new(
                 lookup
@@ -219,14 +229,14 @@ mod tests {
     fn fallback_config_contains_public_resolvers() {
         let config = fallback_config();
         let servers = config.name_servers();
-        assert!(servers.len() >= 12);
-        assert!(servers.iter().any(|server| server.socket_addr.ip()
-            == std::net::IpAddr::V4(std::net::Ipv4Addr::new(1, 1, 1, 1))));
+        assert_eq!(servers.len(), 12);
         assert!(
-            servers
-                .iter()
-                .any(|server| server.socket_addr.port() == FALLBACK_DNS_PORT)
+            servers.iter().any(
+                |server| server.ip == std::net::IpAddr::V4(std::net::Ipv4Addr::new(1, 1, 1, 1))
+            )
         );
+        // Each server is asked over UDP and, for a truncated answer, TCP.
+        assert!(servers.iter().all(|server| server.connections.len() == 2));
     }
 
     #[test]
@@ -234,13 +244,13 @@ mod tests {
         let servers = fallback_servers();
         assert_eq!(
             servers.len(),
-            CLOUDFLARE_IPS.len() + GOOGLE_IPS.len() + QUAD9_IPS.len()
+            CLOUDFLARE.ips.len() + GOOGLE.ips.len() + QUAD9.ips.len()
         );
     }
 
     #[tokio::test]
     async fn built_resolver_prefers_ipv4_and_ipv6_lookup() {
-        let resolver = build_resolver();
+        let resolver = build_resolver().expect("a resolver");
         assert_eq!(
             resolver.options().ip_strategy,
             LookupIpStrategy::Ipv4AndIpv6
