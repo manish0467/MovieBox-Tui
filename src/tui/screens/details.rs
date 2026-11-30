@@ -1437,6 +1437,9 @@ pub fn draw(frame: &mut Frame, area: Rect, state: &mut AppState, theme: &Theme) 
                         crate::providers::models::ProviderKind::ToonPlay => {
                             "ToonPlay CDN".to_string()
                         }
+                        crate::providers::models::ProviderKind::KotoPlay => {
+                            "MegaPlay CDN".to_string()
+                        }
                     }
                 };
 

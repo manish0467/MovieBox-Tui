@@ -18,6 +18,7 @@ pub struct MovieBoxService {
     pub addon_client: crate::providers::addons::AddonClient,
     pub dramachi_client: crate::providers::dramachi::DramachiClient,
     pub toonplay_client: crate::providers::toonplay::ToonPlayClient,
+    pub kotoplay_client: crate::providers::kotoplay::KotoPlayClient,
     pub http_client: reqwest::Client,
 }
 
@@ -42,6 +43,7 @@ impl MovieBoxService {
             addon_client: crate::providers::addons::AddonClient::new(),
             dramachi_client: crate::providers::dramachi::DramachiClient::new(),
             toonplay_client: crate::providers::toonplay::ToonPlayClient::new(),
+            kotoplay_client: crate::providers::kotoplay::KotoPlayClient::new(),
             http_client,
         }
     }
@@ -59,6 +61,7 @@ impl MovieBoxService {
             ProviderKind::Addons => Provider::capabilities(&self.addon_client),
             ProviderKind::Dramachi => Provider::capabilities(&self.dramachi_client),
             ProviderKind::ToonPlay => Provider::capabilities(&self.toonplay_client),
+            ProviderKind::KotoPlay => Provider::capabilities(&self.kotoplay_client),
         }
     }
 
@@ -94,6 +97,7 @@ impl MovieBoxService {
             ProviderKind::Addons => Provider::search(&self.addon_client, query, page).await,
             ProviderKind::Dramachi => Provider::search(&self.dramachi_client, query, page).await,
             ProviderKind::ToonPlay => Provider::search(&self.toonplay_client, query, page).await,
+            ProviderKind::KotoPlay => Provider::search(&self.kotoplay_client, query, page).await,
         }
     }
 
@@ -163,6 +167,7 @@ impl MovieBoxService {
             ProviderKind::Addons => Provider::details(&self.addon_client, subject_id).await,
             ProviderKind::Dramachi => Provider::details(&self.dramachi_client, subject_id).await,
             ProviderKind::ToonPlay => Provider::details(&self.toonplay_client, subject_id).await,
+            ProviderKind::KotoPlay => Provider::details(&self.kotoplay_client, subject_id).await,
         }
     }
 
@@ -255,6 +260,15 @@ impl MovieBoxService {
             ProviderKind::ToonPlay => {
                 crate::providers::ReleaseProvider::episode_streams(
                     &self.toonplay_client,
+                    subject_id,
+                    season,
+                    episode,
+                )
+                .await
+            }
+            ProviderKind::KotoPlay => {
+                crate::providers::ReleaseProvider::episode_streams(
+                    &self.kotoplay_client,
                     subject_id,
                     season,
                     episode,
@@ -376,6 +390,12 @@ impl MovieBoxService {
         season: usize,
         episode: usize,
     ) -> Result<Vec<crate::providers::models::SubtitleOption>, String> {
+        // A KotoPlay release names its MegaPlay server: its tracks are that server's subtitles.
+        if let Some(resolved) = self.kotoplay_client.resolve_resource(resource_id).await {
+            return resolved
+                .map(|stream| stream.subtitles)
+                .map_err(|error| error.to_string());
+        }
         if !subject_id.is_empty() && !resource_id.is_empty() {
             let sid = subject_id.to_string();
             let rid = resource_id.to_string();
