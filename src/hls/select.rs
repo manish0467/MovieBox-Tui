@@ -53,6 +53,51 @@ pub fn pick_audio<'a>(
         .copied()
 }
 
+/// The rendition of `group` in `language` and nothing else (no default or first as a stand-in), skipping any
+/// whose URI is in `taken`: an extra language is kept only when the source really has it.
+pub fn find_audio<'a>(
+    renditions: &'a [Rendition],
+    group: &str,
+    language: &str,
+    taken: &[&str],
+) -> Option<&'a Rendition> {
+    let language = language.trim();
+    if language.is_empty() {
+        return None;
+    }
+    renditions.iter().find(|r| {
+        r.group_id == group
+            && r.uri.as_deref().is_some_and(|uri| !taken.contains(&uri))
+            && (r
+                .language
+                .as_deref()
+                .is_some_and(|l| same_language(l, language))
+                || same_language(&r.name, language))
+    })
+}
+
+/// The ISO 639-2 code of `language` (a 639-1 or 639-2 code, or a name), for a stream's language descriptor.
+pub fn iso639_2(language: &str) -> Option<[u8; 3]> {
+    let primary = language
+        .trim()
+        .to_ascii_lowercase()
+        .split(['-', '_'])
+        .next()
+        .unwrap_or_default()
+        .to_string();
+    let code = LANGUAGES
+        .iter()
+        .find(|forms| forms.contains(&primary.as_str()))
+        .and_then(|forms| forms.iter().find(|form| form.len() == 3).copied())
+        .map(str::to_string)
+        .or_else(|| {
+            (primary.len() == 3 && primary.bytes().all(|b| b.is_ascii_lowercase()))
+                .then_some(primary)
+        })?;
+    let bytes = code.as_bytes();
+    Some([bytes[0], bytes[1], bytes[2]])
+}
+
 const LANGUAGES: &[&[&str]] = &[
     &["en", "eng", "english"],
     &["hi", "hin", "hindi"],
@@ -63,6 +108,20 @@ const LANGUAGES: &[&[&str]] = &[
     &["kn", "kan", "kannada"],
     &["bn", "ben", "bengali", "bangla"],
     &["es", "spa", "spanish"],
+    &["fr", "fre", "fra", "french"],
+    &["de", "ger", "deu", "german"],
+    &["pt", "por", "portuguese"],
+    &["it", "ita", "italian"],
+    &["ru", "rus", "russian"],
+    &["ko", "kor", "korean"],
+    &["zh", "chi", "zho", "chinese"],
+    &["ar", "ara", "arabic"],
+    &["tr", "tur", "turkish"],
+    &["id", "ind", "indonesian"],
+    &["ms", "may", "msa", "malay"],
+    &["th", "tha", "thai"],
+    &["vi", "vie", "vietnamese"],
+    &["ur", "urd", "urdu"],
 ];
 
 fn same_language(a: &str, b: &str) -> bool {
@@ -172,5 +231,53 @@ mod tests {
             pick_audio(&list, "audio", Some("ta")).unwrap().name,
             "Japanese"
         );
+    }
+
+    #[test]
+    fn finds_an_extra_language_only_when_it_is_there() {
+        let renditions = vec![
+            Rendition {
+                group_id: "a".into(),
+                language: Some("jpn".into()),
+                name: "Japanese".into(),
+                default: true,
+                uri: Some("/ja".into()),
+            },
+            Rendition {
+                group_id: "a".into(),
+                language: Some("en-US".into()),
+                name: "English".into(),
+                default: false,
+                uri: Some("/en".into()),
+            },
+            Rendition {
+                group_id: "b".into(),
+                language: Some("hin".into()),
+                name: "Hindi".into(),
+                default: false,
+                uri: Some("/hi".into()),
+            },
+        ];
+        assert_eq!(
+            find_audio(&renditions, "a", "en", &[]).and_then(|r| r.uri.as_deref()),
+            Some("/en")
+        );
+        // No stand-in: Hindi is in another group, and the default is never taken for it.
+        assert!(find_audio(&renditions, "a", "hi", &[]).is_none());
+        // A track already taken is not taken twice.
+        assert!(find_audio(&renditions, "a", "ja", &["/ja"]).is_none());
+        assert!(find_audio(&renditions, "a", " ", &[]).is_none());
+    }
+
+    #[test]
+    fn three_letter_codes_for_the_language_descriptor() {
+        assert_eq!(iso639_2("en"), Some(*b"eng"));
+        assert_eq!(iso639_2("en-US"), Some(*b"eng"));
+        assert_eq!(iso639_2("Japanese"), Some(*b"jpn"));
+        assert_eq!(iso639_2("fr"), Some(*b"fre"));
+        assert_eq!(iso639_2("kor"), Some(*b"kor"));
+        assert_eq!(iso639_2("xyz"), Some(*b"xyz"));
+        assert_eq!(iso639_2("klingon"), None);
+        assert_eq!(iso639_2(""), None);
     }
 }
