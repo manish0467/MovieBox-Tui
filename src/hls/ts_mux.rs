@@ -220,30 +220,65 @@ pub struct Counters {
 }
 
 /// Writes the output program: tables and re-stamped PES units.
+///
+/// The first audio track is on [`AUDIO_PID`], each further one on the next PID. With more than one, each track
+/// carries an ISO 639 language descriptor so a player can name it.
 #[derive(Debug, Clone)]
 pub struct Muxer {
     counters: Counters,
+    /// The continuity counters of the audio tracks after the first.
+    extra_counters: Vec<u8>,
     video: Elementary,
-    audio: Elementary,
+    audio: Vec<Elementary>,
 }
 
 impl Muxer {
     pub fn new(video: Option<Elementary>, audio: Option<Elementary>, counters: Counters) -> Self {
+        Self::with_tracks(video, vec![audio], counters, Vec::new())
+    }
+
+    /// A program with one video stream and `audio.len()` audio tracks (at least one).
+    pub fn with_tracks(
+        video: Option<Elementary>,
+        audio: Vec<Option<Elementary>>,
+        counters: Counters,
+        extra_counters: Vec<u8>,
+    ) -> Self {
+        let default_audio = || Elementary {
+            stream_type: STREAM_TYPE_AAC,
+            es_info: Vec::new(),
+        };
+        let mut audio: Vec<Elementary> = audio
+            .into_iter()
+            .map(|stream| stream.unwrap_or_else(default_audio))
+            .collect();
+        if audio.is_empty() {
+            audio.push(default_audio());
+        }
+        let mut extra_counters = extra_counters;
+        extra_counters.resize(audio.len() - 1, 0);
         Self {
             counters,
+            extra_counters,
             video: video.unwrap_or(Elementary {
                 stream_type: STREAM_TYPE_H264,
                 es_info: Vec::new(),
             }),
-            audio: audio.unwrap_or(Elementary {
-                stream_type: STREAM_TYPE_AAC,
-                es_info: Vec::new(),
-            }),
+            audio,
         }
     }
 
     pub fn counters(&self) -> Counters {
         self.counters
+    }
+
+    pub fn extra_counters(&self) -> &[u8] {
+        &self.extra_counters
+    }
+
+    /// The PID of audio track `track` (0 is the first).
+    pub fn audio_pid(track: usize) -> u16 {
+        AUDIO_PID + track as u16
     }
 
     /// The PAT and PMT, written at the start and before every video segment.
@@ -258,7 +293,13 @@ impl Muxer {
         pmt.extend_from_slice(&[0xc1, 0x00, 0x00]);
         pmt.extend_from_slice(&(0xe000 | VIDEO_PID).to_be_bytes()); // PCR PID
         pmt.extend_from_slice(&[0xf0, 0x00]);
-        for (pid, stream) in [(VIDEO_PID, &self.video), (AUDIO_PID, &self.audio)] {
+        let streams = std::iter::once((VIDEO_PID, &self.video)).chain(
+            self.audio
+                .iter()
+                .enumerate()
+                .map(|(track, stream)| (Self::audio_pid(track), stream)),
+        );
+        for (pid, stream) in streams {
             pmt.push(stream.stream_type);
             pmt.extend_from_slice(&(0xe000 | pid).to_be_bytes());
             let len = stream.es_info.len().min(0x3ff) as u16;
@@ -269,10 +310,16 @@ impl Muxer {
     }
 
     pub fn write_unit(&mut self, unit: &PesUnit, pid: u16, out: &mut Vec<u8>) {
-        let counter = if pid == AUDIO_PID {
+        let counter = if pid == VIDEO_PID {
+            &mut self.counters.video
+        } else if pid == AUDIO_PID {
             &mut self.counters.audio
         } else {
-            &mut self.counters.video
+            let slot = usize::from(pid.saturating_sub(AUDIO_PID + 1));
+            if slot >= self.extra_counters.len() {
+                self.extra_counters.resize(slot + 1, 0);
+            }
+            &mut self.extra_counters[slot]
         };
         for packet in &unit.packets {
             let mut packet = *packet;
@@ -289,6 +336,28 @@ impl Muxer {
         }
     }
 }
+
+/// `es_info` with an ISO 639 language descriptor for `language` (a 3-letter code), unless it already has one.
+pub fn with_language(mut es_info: Vec<u8>, language: [u8; 3]) -> Vec<u8> {
+    let mut at = 0;
+    while at + 2 <= es_info.len() {
+        if es_info[at] == ISO_639_DESCRIPTOR {
+            return es_info;
+        }
+        at += 2 + usize::from(es_info[at + 1]);
+    }
+    es_info.extend_from_slice(&[
+        ISO_639_DESCRIPTOR,
+        4,
+        language[0],
+        language[1],
+        language[2],
+        0,
+    ]);
+    es_info
+}
+
+const ISO_639_DESCRIPTOR: u8 = 0x0a;
 
 /// One PSI section in one packet: `body` is the section without its length
 /// bytes filled in and without the CRC.
@@ -326,8 +395,18 @@ pub fn crc32_mpeg(data: &[u8]) -> u32 {
     crc
 }
 
-/// Where an interleave stands, so a paused download continues exactly there.
+/// Where one audio track after the first stands, in [`InterleaveState::extra`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct TrackState {
+    pub counter: u8,
+    pub audio_front: usize,
+    pub audio_skip: usize,
+    pub audio_next: usize,
+}
+
+/// Where an interleave stands, so a paused download continues exactly there. The first audio track keeps the
+/// fields it always had (older checkpoints still resume); further tracks are in [`Self::extra`].
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct InterleaveState {
     pub counters: Counters,
     /// The audio segment the first queued unit came from.
@@ -336,40 +415,108 @@ pub struct InterleaveState {
     pub audio_skip: usize,
     /// The next audio segment to fetch.
     pub audio_next: usize,
+    /// The audio tracks after the first, in order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extra: Vec<TrackState>,
 }
 
-/// Merges whole video segments with the audio that plays alongside them.
+/// One audio track's queue of units waiting for their video.
+#[derive(Debug)]
+struct Track {
+    stream: Option<Elementary>,
+    /// Its ISO 639-2 code, written as a descriptor when the program has several tracks.
+    language: Option<[u8; 3]>,
+    queue: VecDeque<(usize, PesUnit)>,
+    front_written: usize,
+    next: usize,
+}
+
+impl Track {
+    fn new(front: usize, skip: usize, language: Option<[u8; 3]>) -> Self {
+        Self {
+            stream: None,
+            language,
+            queue: VecDeque::new(),
+            front_written: skip,
+            next: front,
+        }
+    }
+
+    fn state(&self) -> (usize, usize, usize) {
+        match self.queue.front() {
+            Some((index, _)) => (*index, self.front_written, self.next),
+            None => (self.next, 0, self.next),
+        }
+    }
+}
+
+/// Merges whole video segments with the audio that plays alongside them: one audio track, or several (a
+/// download that keeps more than one language), each on its own PID.
 #[derive(Debug)]
 pub struct Interleaver {
     muxer: Option<Muxer>,
     counters: Counters,
-    audio_stream: Option<Elementary>,
-    queue: VecDeque<(usize, PesUnit)>,
-    front_written: usize,
-    audio_next: usize,
+    extra_counters: Vec<u8>,
+    tracks: Vec<Track>,
 }
 
 impl Interleaver {
     pub fn new(state: InterleaveState) -> Self {
+        Self::with_tracks(state, vec![None])
+    }
+
+    /// An interleaver for `languages.len()` audio tracks (at least one), each with its ISO 639-2 code if known.
+    pub fn with_tracks(state: InterleaveState, languages: Vec<Option<[u8; 3]>>) -> Self {
+        let languages = if languages.is_empty() {
+            vec![None]
+        } else {
+            languages
+        };
+        let mut tracks = Vec::with_capacity(languages.len());
+        let mut extra_counters = Vec::new();
+        for (track, language) in languages.into_iter().enumerate() {
+            if track == 0 {
+                tracks.push(Track::new(state.audio_front, state.audio_skip, language));
+            } else {
+                let saved = state.extra.get(track - 1).copied().unwrap_or_default();
+                extra_counters.push(saved.counter);
+                tracks.push(Track::new(saved.audio_front, saved.audio_skip, language));
+            }
+        }
         Self {
             muxer: None,
             counters: state.counters,
-            audio_stream: None,
-            queue: VecDeque::new(),
-            front_written: state.audio_skip,
-            audio_next: state.audio_front,
+            extra_counters,
+            tracks,
         }
+    }
+
+    pub fn track_count(&self) -> usize {
+        self.tracks.len()
     }
 
     /// The next audio segment index to hand to [`Self::push_audio`].
     pub fn audio_next(&self) -> usize {
-        self.audio_next
+        self.audio_next_of(0)
+    }
+
+    /// The next segment index of audio track `track`.
+    pub fn audio_next_of(&self, track: usize) -> usize {
+        self.tracks.get(track).map_or(0, |t| t.next)
     }
 
     /// True while the queued audio does not reach `until` (a video DTS).
     pub fn needs_audio(&self, until: Option<u64>) -> bool {
-        match (self.queue.back().and_then(|(_, unit)| unit.dts), until) {
-            (_, None) => self.queue.is_empty(),
+        self.needs_audio_of(0, until)
+    }
+
+    /// [`Self::needs_audio`] for audio track `track`.
+    pub fn needs_audio_of(&self, track: usize, until: Option<u64>) -> bool {
+        let Some(track) = self.tracks.get(track) else {
+            return false;
+        };
+        match (track.queue.back().and_then(|(_, unit)| unit.dts), until) {
+            (_, None) => track.queue.is_empty(),
             (None, Some(_)) => true,
             (Some(last), Some(until)) => last < until,
         }
@@ -378,44 +525,70 @@ impl Interleaver {
     /// Queues audio segment `index`. On a resume the first one pushed is
     /// [`InterleaveState::audio_front`], whose written units are skipped.
     pub fn push_audio(&mut self, index: usize, segment: DemuxedSegment) {
-        if self.audio_stream.is_none() {
-            self.audio_stream = segment.stream.clone();
+        self.push_audio_to(0, index, segment);
+    }
+
+    /// [`Self::push_audio`] for audio track `track`.
+    pub fn push_audio_to(&mut self, track: usize, index: usize, segment: DemuxedSegment) {
+        let Some(track) = self.tracks.get_mut(track) else {
+            return;
+        };
+        if track.stream.is_none() {
+            track.stream = segment.stream.clone();
         }
         // Only the segment that becomes the front can have written units: on a
         // resume, the one the pause was in.
-        let skip = if self.queue.is_empty() {
-            let skip = if index == self.audio_next {
-                self.front_written
+        let skip = if track.queue.is_empty() {
+            let skip = if index == track.next {
+                track.front_written
             } else {
                 0
             };
-            self.front_written = skip;
+            track.front_written = skip;
             skip
         } else {
             0
         };
         let skipped = skip.min(segment.units.len());
-        self.queue.extend(
+        track.queue.extend(
             segment
                 .units
                 .into_iter()
                 .skip(skipped)
                 .map(|unit| (index, unit)),
         );
-        if self.queue.is_empty() {
+        if track.queue.is_empty() {
             // Everything in it was written already: nothing to skip in the next.
-            self.front_written = 0;
+            track.front_written = 0;
         }
-        self.audio_next = index + 1;
+        track.next = index + 1;
     }
 
     /// Writes one video segment and the audio due before each of its units.
     pub fn write_video(&mut self, segment: DemuxedSegment, out: &mut Vec<u8>) {
         if self.muxer.is_none() {
-            self.muxer = Some(Muxer::new(
+            let several = self.tracks.len() > 1;
+            let audio = self
+                .tracks
+                .iter()
+                .map(|track| match (&track.stream, track.language) {
+                    (Some(stream), Some(language)) if several => Some(Elementary {
+                        stream_type: stream.stream_type,
+                        es_info: with_language(stream.es_info.clone(), language),
+                    }),
+                    (Some(stream), _) => Some(stream.clone()),
+                    (None, Some(language)) if several => Some(Elementary {
+                        stream_type: STREAM_TYPE_AAC,
+                        es_info: with_language(Vec::new(), language),
+                    }),
+                    (None, _) => None,
+                })
+                .collect();
+            self.muxer = Some(Muxer::with_tracks(
                 segment.stream.clone(),
-                self.audio_stream.clone(),
+                audio,
                 self.counters,
+                self.extra_counters.clone(),
             ));
         }
         let Some(mut muxer) = self.muxer.take() else {
@@ -424,7 +597,9 @@ impl Interleaver {
         muxer.write_tables(out);
         for unit in &segment.units {
             if let Some(dts) = unit.dts {
-                self.write_audio_until(&mut muxer, Some(dts), out);
+                for track in 0..self.tracks.len() {
+                    self.write_audio_until(&mut muxer, track, Some(dts), out);
+                }
             }
             muxer.write_unit(unit, VIDEO_PID, out);
         }
@@ -434,13 +609,25 @@ impl Interleaver {
     /// Writes the audio left after the last video segment.
     pub fn finish(&mut self, out: &mut Vec<u8>) {
         if let Some(mut muxer) = self.muxer.take() {
-            self.write_audio_until(&mut muxer, None, out);
+            for track in 0..self.tracks.len() {
+                self.write_audio_until(&mut muxer, track, None, out);
+            }
             self.muxer = Some(muxer);
         }
     }
 
-    fn write_audio_until(&mut self, muxer: &mut Muxer, until: Option<u64>, out: &mut Vec<u8>) {
-        while let Some((index, unit)) = self.queue.front() {
+    fn write_audio_until(
+        &mut self,
+        muxer: &mut Muxer,
+        track: usize,
+        until: Option<u64>,
+        out: &mut Vec<u8>,
+    ) {
+        let pid = Muxer::audio_pid(track);
+        let Some(track) = self.tracks.get_mut(track) else {
+            return;
+        };
+        while let Some((index, unit)) = track.queue.front() {
             let due = match (unit.dts, until) {
                 (Some(dts), Some(until)) => dts <= until,
                 _ => true,
@@ -449,32 +636,46 @@ impl Interleaver {
                 break;
             }
             let index = *index;
-            muxer.write_unit(unit, AUDIO_PID, out);
-            self.queue.pop_front();
-            let next_index = self.queue.front().map(|(i, _)| *i);
+            muxer.write_unit(unit, pid, out);
+            track.queue.pop_front();
+            let next_index = track.queue.front().map(|(i, _)| *i);
             if next_index == Some(index) {
-                self.front_written += 1;
+                track.front_written += 1;
             } else {
-                self.front_written = 0;
+                track.front_written = 0;
             }
         }
     }
 
     pub fn state(&self) -> InterleaveState {
         let counters = self.muxer.as_ref().map_or(self.counters, Muxer::counters);
-        match self.queue.front() {
-            Some((index, _)) => InterleaveState {
-                counters,
-                audio_front: *index,
-                audio_skip: self.front_written,
-                audio_next: self.audio_next,
-            },
-            None => InterleaveState {
-                counters,
-                audio_front: self.audio_next,
-                audio_skip: 0,
-                audio_next: self.audio_next,
-            },
+        let extra_counters = self
+            .muxer
+            .as_ref()
+            .map_or(self.extra_counters.clone(), |m| m.extra_counters().to_vec());
+        let (audio_front, audio_skip, audio_next) =
+            self.tracks.first().map_or((0, 0, 0), Track::state);
+        let extra = self
+            .tracks
+            .iter()
+            .enumerate()
+            .skip(1)
+            .map(|(track, t)| {
+                let (audio_front, audio_skip, audio_next) = t.state();
+                TrackState {
+                    counter: extra_counters.get(track - 1).copied().unwrap_or(0),
+                    audio_front,
+                    audio_skip,
+                    audio_next,
+                }
+            })
+            .collect();
+        InterleaveState {
+            counters,
+            audio_front,
+            audio_skip,
+            audio_next,
+            extra,
         }
     }
 
@@ -726,7 +927,7 @@ pub(crate) mod tests {
             "the pause falls inside an audio segment"
         );
         let mut resumed = whole[..bytes].to_vec();
-        let mut again = Interleaver::new(state);
+        let mut again = Interleaver::new(state.clone());
         for (index, segment) in audio_segments
             .iter()
             .enumerate()
@@ -754,5 +955,22 @@ pub(crate) mod tests {
             0x00, 0xb0, 0x0d, 0x00, 0x01, 0xc1, 0x00, 0x00, 0x00, 0x01, 0xf0, 0x00,
         ];
         assert_eq!(crc32_mpeg(&pat), 0x2ab1_04b2);
+    }
+
+    #[test]
+    fn a_checkpoint_from_before_extra_tracks_still_reads() {
+        let old = r#"{"counters":{"pat":1,"pmt":2,"video":3,"audio":4},"audio_front":5,"audio_skip":6,"audio_next":7}"#;
+        let state: InterleaveState = serde_json::from_str(old).unwrap();
+        assert_eq!(state.audio_next, 7);
+        assert!(state.extra.is_empty());
+        // And a one-track state is written the way it always was.
+        assert!(!serde_json::to_string(&state).unwrap().contains("extra"));
+    }
+
+    #[test]
+    fn a_language_descriptor_is_added_once() {
+        let with = with_language(vec![0x05, 0x04, b'A', b'C', b'-', b'3'], *b"eng");
+        assert_eq!(&with[6..], &[0x0a, 4, b'e', b'n', b'g', 0]);
+        assert_eq!(with_language(with.clone(), *b"jpn"), with);
     }
 }

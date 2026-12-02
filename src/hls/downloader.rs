@@ -38,6 +38,8 @@ pub struct HlsRequest<'a> {
     pub max_height: Option<u32>,
     /// The audio language (ISO 639-1/2 or a name); see [`select::pick_audio`].
     pub audio_language: Option<&'a str>,
+    /// Further audio languages to keep as extra tracks, each only when the source has it.
+    pub extra_audio_languages: &'a [String],
     /// The sidecar file that records progress for a resume.
     pub checkpoint: &'a Path,
 }
@@ -59,8 +61,15 @@ struct Plan {
     video: MediaPlaylist,
     /// The separate audio, when the variant has none of its own.
     audio: Option<MediaPlaylist>,
+    /// Further audio tracks in other languages (only with a separate [`Self::audio`]).
+    extra_audio: Vec<MediaPlaylist>,
+    /// The ISO 639-2 code of each audio track, the first then the extras.
+    languages: Vec<Option<[u8; 3]>>,
     key: String,
 }
+
+/// At most this many audio tracks in one download: the program table must fit in one TS packet.
+const MAX_AUDIO_TRACKS: usize = 4;
 
 /// Downloads `request` into `file`, resuming from the checkpoint when it
 /// matches. The file is written strictly in order, so it can be a
@@ -78,7 +87,8 @@ where
     let plan = plan(client, &request).await?;
     let total_seconds = plan.video.duration();
     let video_count = plan.video.segments.len();
-    let audio_count = plan.audio.as_ref().map_or(0, |a| a.segments.len());
+    let mut audio_counts: Vec<usize> = plan.audio.iter().map(|a| a.segments.len()).collect();
+    audio_counts.extend(plan.extra_audio.iter().map(|a| a.segments.len()));
 
     let file_len = file.metadata().await?.len();
     let mut state = match read_checkpoint(request.checkpoint).await {
@@ -92,6 +102,7 @@ where
             interleave: InterleaveState::default(),
         },
     };
+    let tracks = plan.languages.len().max(1);
     // Whatever came after the last checkpoint is written again.
     file.set_len(state.bytes).await?;
     file.seek(std::io::SeekFrom::Start(state.bytes)).await?;
@@ -105,17 +116,35 @@ where
         VIDEO_WORKERS,
         &cancel,
     );
-    let mut audio = plan.audio.as_ref().map(|audio| {
-        spawn_fetcher(
-            client,
-            request.headers,
-            urls(audio),
-            state.interleave.audio_front,
-            AUDIO_WORKERS,
-            &cancel,
-        )
-    });
-    let mut interleaver = Interleaver::new(state.interleave);
+    // One fetcher per audio track: the first, then the extras, each from where the checkpoint left it.
+    let mut audio: Vec<_> = plan
+        .audio
+        .iter()
+        .chain(plan.extra_audio.iter())
+        .enumerate()
+        .map(|(track, playlist)| {
+            let front = if track == 0 {
+                state.interleave.audio_front
+            } else {
+                state
+                    .interleave
+                    .extra
+                    .get(track - 1)
+                    .map_or(0, |t| t.audio_front)
+            };
+            spawn_fetcher(
+                client,
+                request.headers,
+                urls(playlist),
+                front,
+                AUDIO_WORKERS,
+                &cancel,
+            )
+        })
+        .collect();
+    let mut interleaver =
+        Interleaver::with_tracks(state.interleave.clone(), plan.languages.clone());
+    debug_assert!(audio.is_empty() || interleaver.track_count() == tracks);
 
     let started = Instant::now();
     let session_start = state.bytes;
@@ -128,28 +157,31 @@ where
         }
         let bytes = receive(&mut video, index).await?;
         buffer.clear();
-        match audio.as_mut() {
-            Some(audio) => {
-                let segment = ts_mux::demux(&bytes)?;
-                let until = Interleaver::video_until(&segment);
-                while interleaver.needs_audio(until) && interleaver.audio_next() < audio_count {
-                    let next = interleaver.audio_next();
-                    let audio_bytes = receive(audio, next).await?;
-                    interleaver.push_audio(next, ts_mux::demux(&audio_bytes)?);
-                }
-                interleaver.write_video(segment, &mut buffer);
-            }
+        if audio.is_empty() {
             // The variant carries its own sound: its segments join as they are.
-            None => buffer.extend_from_slice(&bytes),
+            buffer.extend_from_slice(&bytes);
+        } else {
+            let segment = ts_mux::demux(&bytes)?;
+            let until = Interleaver::video_until(&segment);
+            for (track, fetcher) in audio.iter_mut().enumerate() {
+                while interleaver.needs_audio_of(track, until)
+                    && interleaver.audio_next_of(track) < audio_counts[track]
+                {
+                    let next = interleaver.audio_next_of(track);
+                    let audio_bytes = receive(fetcher, next).await?;
+                    interleaver.push_audio_to(track, next, ts_mux::demux(&audio_bytes)?);
+                }
+            }
+            interleaver.write_video(segment, &mut buffer);
         }
-        if index + 1 == video_count
-            && let Some(audio) = audio.as_mut()
-        {
+        if index + 1 == video_count && !audio.is_empty() {
             // The tail of the audio, after the last picture.
-            while interleaver.audio_next() < audio_count {
-                let next = interleaver.audio_next();
-                let audio_bytes = receive(audio, next).await?;
-                interleaver.push_audio(next, ts_mux::demux(&audio_bytes)?);
+            for (track, fetcher) in audio.iter_mut().enumerate() {
+                while interleaver.audio_next_of(track) < audio_counts[track] {
+                    let next = interleaver.audio_next_of(track);
+                    let audio_bytes = receive(fetcher, next).await?;
+                    interleaver.push_audio_to(track, next, ts_mux::demux(&audio_bytes)?);
+                }
             }
             interleaver.finish(&mut buffer);
         }
@@ -225,6 +257,8 @@ async fn plan(client: &Client, request: &HlsRequest<'_>) -> Result<Plan, HlsErro
             key: format!("media|{}", video.segments.len()),
             video,
             audio: None,
+            extra_audio: Vec::new(),
+            languages: Vec::new(),
         }),
         Playlist::Master(master) => {
             let variant = select::pick_variant(&master.variants, request.max_height)
@@ -238,7 +272,45 @@ async fn plan(client: &Client, request: &HlsRequest<'_>) -> Result<Plan, HlsErro
                 Some(uri) => Some(media(client, uri, request.headers).await?),
                 None => None,
             };
-            let key = format!(
+            // Extra languages, each only when the same audio group really has it.
+            let mut extras = Vec::new();
+            if let (Some(group), Some(first)) = (variant.audio_group.as_deref(), rendition) {
+                let mut taken: Vec<&str> = first.uri.as_deref().into_iter().collect();
+                for language in request.extra_audio_languages {
+                    if 1 + extras.len() >= MAX_AUDIO_TRACKS {
+                        break;
+                    }
+                    if let Some(found) = select::find_audio(&master.audio, group, language, &taken)
+                    {
+                        if let Some(uri) = found.uri.as_deref() {
+                            taken.push(uri);
+                            extras.push(found);
+                        }
+                    }
+                }
+            }
+            let mut extra_audio = Vec::with_capacity(extras.len());
+            for rendition in &extras {
+                if let Some(uri) = rendition.uri.as_deref() {
+                    extra_audio.push(media(client, uri, request.headers).await?);
+                }
+            }
+            let language_of = |r: &super::playlist::Rendition| {
+                r.language
+                    .as_deref()
+                    .and_then(select::iso639_2)
+                    .or_else(|| select::iso639_2(&r.name))
+            };
+            let languages: Vec<Option<[u8; 3]>> = if audio.is_some() {
+                rendition
+                    .into_iter()
+                    .chain(extras.iter().copied())
+                    .map(language_of)
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let mut key = format!(
                 "{}x{}|{}|{}|{}|{}",
                 variant.height.unwrap_or(0),
                 variant.bandwidth,
@@ -247,7 +319,27 @@ async fn plan(client: &Client, request: &HlsRequest<'_>) -> Result<Plan, HlsErro
                 video.segments.len(),
                 audio.as_ref().map_or(0, |a| a.segments.len()),
             );
-            Ok(Plan { video, audio, key })
+            // Only a download with extra tracks has a longer key, so an older checkpoint still resumes.
+            for (rendition, playlist) in extras.iter().zip(&extra_audio) {
+                key.push_str(&format!(
+                    "|+{}|{}|{}",
+                    rendition.name,
+                    rendition.language.as_deref().unwrap_or(""),
+                    playlist.segments.len()
+                ));
+            }
+            let extra_audio = if audio.is_some() {
+                extra_audio
+            } else {
+                Vec::new()
+            };
+            Ok(Plan {
+                video,
+                audio,
+                extra_audio,
+                languages,
+                key,
+            })
         }
     }
 }
@@ -511,6 +603,14 @@ mod tests {
         }
         audio.push_str("#EXT-X-ENDLIST\n");
         routes.insert("/ja.m3u8".into(), audio.into_bytes());
+        // English: the same timing on its own segment links.
+        let mut english = String::from("#EXTM3U\n");
+        for i in 0..13u64 {
+            english.push_str(&format!("#EXTINF:0.34,\n/e/{i}.css\n"));
+            routes.insert(format!("/e/{i}.css"), audio_segment(i * 30_000));
+        }
+        english.push_str("#EXT-X-ENDLIST\n");
+        routes.insert("/en.m3u8".into(), english.into_bytes());
         routes
     }
 
@@ -518,6 +618,15 @@ mod tests {
         server: &Server,
         directory: &Path,
         cancel: Arc<AtomicBool>,
+    ) -> (Result<DownloadOutcome, HlsError>, Vec<u8>) {
+        run_with(server, directory, cancel, &[]).await
+    }
+
+    async fn run_with(
+        server: &Server,
+        directory: &Path,
+        cancel: Arc<AtomicBool>,
+        extra: &[String],
     ) -> (Result<DownloadOutcome, HlsError>, Vec<u8>) {
         let output = directory.join("film.ts");
         let file = tokio::fs::OpenOptions::new()
@@ -536,6 +645,7 @@ mod tests {
             headers: &headers,
             max_height: Some(1080),
             audio_language: Some("ja"),
+            extra_audio_languages: extra,
             checkpoint: &checkpoint,
         };
         let flag = Arc::clone(&cancel);
@@ -548,6 +658,78 @@ mod tests {
         })
         .await;
         (result, tokio::fs::read(&output).await.unwrap())
+    }
+
+    #[tokio::test]
+    async fn keeps_extra_audio_languages_as_labelled_tracks_across_resumes() {
+        let server = serve(routes()).await;
+        let directory = tempfile::tempdir().unwrap();
+        // English is on offer, Hindi is not: only English joins Japanese.
+        let extra = vec!["en".to_string(), "hi".to_string()];
+        let mut pauses = 0;
+        let output = loop {
+            let (result, bytes) = run_with(
+                &server,
+                directory.path(),
+                Arc::new(AtomicBool::new(false)),
+                &extra,
+            )
+            .await;
+            match result.unwrap() {
+                DownloadOutcome::Paused { .. } => {
+                    pauses += 1;
+                    assert!(pauses < 100, "no progress");
+                }
+                DownloadOutcome::Completed { .. } => break bytes,
+            }
+        };
+        assert!(pauses >= 2);
+
+        // The same bytes as an unpaused download of the same choice.
+        let fresh = tempfile::tempdir().unwrap();
+        let output_path = fresh.path().join("film.ts");
+        let file = File::create(&output_path).await.unwrap();
+        let url = format!("{}/master.m3u8", server.base);
+        let headers = headers();
+        let checkpoint = fresh.path().join("cp.json");
+        let request = HlsRequest {
+            url: &url,
+            headers: &headers,
+            max_height: Some(1080),
+            audio_language: Some("ja"),
+            extra_audio_languages: &extra,
+            checkpoint: &checkpoint,
+        };
+        download(
+            &Client::new(),
+            request,
+            file,
+            Arc::new(AtomicBool::new(false)),
+            |_| {},
+        )
+        .await
+        .unwrap();
+        assert_eq!(tokio::fs::read(&output_path).await.unwrap(), output);
+
+        // Video and two audio tracks, each audio segment of both languages used once per run.
+        let pids: std::collections::HashSet<u16> = output
+            .chunks_exact(ts_mux::PACKET)
+            .map(|p| (u16::from(p[1] & 0x1f) << 8) | u16::from(p[2]))
+            .collect();
+        assert!(pids.contains(&ts_mux::VIDEO_PID));
+        assert!(pids.contains(&ts_mux::AUDIO_PID));
+        assert!(pids.contains(&(ts_mux::AUDIO_PID + 1)));
+        assert!(!pids.contains(&(ts_mux::AUDIO_PID + 2)));
+        // The table names both: Japanese first, then English.
+        let pmt = output
+            .chunks_exact(ts_mux::PACKET)
+            .find(|p| ((u16::from(p[1] & 0x1f) << 8) | u16::from(p[2])) == ts_mux::PMT_PID)
+            .unwrap();
+        let text = String::from_utf8_lossy(pmt);
+        let (jpn, eng) = (text.find("jpn").unwrap(), text.find("eng").unwrap());
+        assert!(jpn < eng);
+        let hits = server.hits.lock().unwrap();
+        assert!(hits.contains_key("/en.m3u8") && hits.contains_key("/ja.m3u8"));
     }
 
     #[tokio::test]
@@ -589,6 +771,7 @@ mod tests {
             headers: &headers,
             max_height: Some(1080),
             audio_language: Some("ja"),
+            extra_audio_languages: &[],
             checkpoint: &checkpoint,
         };
         download(
@@ -630,6 +813,7 @@ mod tests {
             headers: &headers,
             max_height: None,
             audio_language: Some("ja"),
+            extra_audio_languages: &[],
             checkpoint: &checkpoint,
         };
         let result = download(
@@ -659,6 +843,7 @@ mod tests {
             headers: &[],
             max_height: None,
             audio_language: None,
+            extra_audio_languages: &[],
             checkpoint: &checkpoint,
         };
         let result = download(
