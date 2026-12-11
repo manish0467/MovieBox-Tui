@@ -1,17 +1,11 @@
-#[cfg(not(target_os = "android"))]
 use std::net::SocketAddr;
-#[cfg(not(target_os = "android"))]
 use std::sync::Arc;
 
-#[cfg(not(target_os = "android"))]
 use hickory_resolver::TokioResolver;
-#[cfg(not(target_os = "android"))]
 use hickory_resolver::config::{
     CLOUDFLARE, GOOGLE, LookupIpStrategy, NameServerConfig, QUAD9, ResolverConfig,
 };
-#[cfg(not(target_os = "android"))]
 use hickory_resolver::net::runtime::TokioRuntimeProvider;
-#[cfg(not(target_os = "android"))]
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 
 pub const DEFAULT_BROWSER_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36";
@@ -21,18 +15,18 @@ pub const APP_HTTP_USER_AGENT: &str = concat!("MovieBox-Tui/", env!("CARGO_PKG_V
 static GLOBAL_RESOLVER: std::sync::LazyLock<Option<Arc<TokioResolver>>> =
     std::sync::LazyLock::new(|| build_resolver().map(Arc::new));
 
-#[cfg(not(target_os = "android"))]
+static FALLBACK_RESOLVER: std::sync::LazyLock<Option<Arc<TokioResolver>>> =
+    std::sync::LazyLock::new(|| build_fallback_resolver().map(Arc::new));
+
 #[derive(Debug, Default, Clone)]
 pub struct FallbackResolver;
 
-#[cfg(not(target_os = "android"))]
 impl FallbackResolver {
     pub fn new() -> Self {
         Self
     }
 }
 
-#[cfg(not(target_os = "android"))]
 fn fallback_servers() -> Vec<std::net::IpAddr> {
     let mut servers = Vec::with_capacity(CLOUDFLARE.ips.len() + GOOGLE.ips.len() + QUAD9.ips.len());
     servers.extend_from_slice(CLOUDFLARE.ips);
@@ -41,7 +35,6 @@ fn fallback_servers() -> Vec<std::net::IpAddr> {
     servers
 }
 
-#[cfg(not(target_os = "android"))]
 fn fallback_config() -> ResolverConfig {
     // Plain DNS (UDP, then TCP) on port 53 to each public server.
     ResolverConfig::from_name_servers(
@@ -50,6 +43,16 @@ fn fallback_config() -> ResolverConfig {
             .map(NameServerConfig::udp_and_tcp)
             .collect(),
     )
+}
+
+fn build_fallback_resolver() -> Option<TokioResolver> {
+    let mut builder =
+        TokioResolver::builder_with_config(fallback_config(), TokioRuntimeProvider::default());
+    builder.options_mut().ip_strategy = LookupIpStrategy::Ipv4AndIpv6;
+    builder
+        .build()
+        .map_err(|e| log::error!("public DNS fallback resolver failed: {e}"))
+        .ok()
 }
 
 /// The system resolver, or the public DNS fallback when the system configuration cannot be read or used.
@@ -70,22 +73,78 @@ fn build_resolver() -> Option<TokioResolver> {
             "system DNS resolver failed ({e}); falling back to public DNS (Cloudflare/Google/Quad9)"
         ),
     }
-    let mut builder =
-        TokioResolver::builder_with_config(fallback_config(), TokioRuntimeProvider::default());
-    builder.options_mut().ip_strategy = LookupIpStrategy::Ipv4AndIpv6;
-    builder
-        .build()
-        .map_err(|e| log::error!("public DNS fallback resolver failed: {e}"))
-        .ok()
+    build_fallback_resolver()
+}
+
+fn is_local_host(host: &str) -> bool {
+    let lower = host.trim_end_matches('.').to_ascii_lowercase();
+    lower == "localhost"
+        || lower.ends_with(".localhost")
+        || lower.parse::<std::net::IpAddr>().is_ok()
+}
+
+/// Detects ISP DNS sinkhole responses (e.g. `0.0.0.0`, `::`, `127.0.0.1`) for public hostnames.
+fn is_sinkhole_response(host: &str, addrs: &[SocketAddr]) -> bool {
+    if addrs.is_empty() {
+        return true;
+    }
+    if is_local_host(host) {
+        return false;
+    }
+    addrs
+        .iter()
+        .all(|addr| addr.ip().is_unspecified() || addr.ip().is_loopback())
+}
+
+#[cfg(target_os = "android")]
+async fn resolve_primary(host: &str) -> Result<Vec<SocketAddr>, String> {
+    // On Android, `lookup_host` goes through `netd` so device Private DNS, VPNs,
+    // and local ISP/BDIX resolvers are honoured before any public DNS fallback.
+    tokio::net::lookup_host((host, 0))
+        .await
+        .map(|iter| iter.collect())
+        .map_err(|e| e.to_string())
 }
 
 #[cfg(not(target_os = "android"))]
+async fn resolve_primary(host: &str) -> Result<Vec<SocketAddr>, String> {
+    let resolver = GLOBAL_RESOLVER
+        .as_ref()
+        .map(Arc::clone)
+        .ok_or_else(|| "no primary DNS resolver could be built".to_string())?;
+    let lookup = resolver.lookup_ip(host).await.map_err(|e| e.to_string())?;
+    Ok(lookup
+        .into_iter()
+        .map(|address| SocketAddr::new(address, 0))
+        .collect())
+}
+
 impl Resolve for FallbackResolver {
     fn resolve(&self, name: Name) -> Resolving {
-        let resolver = GLOBAL_RESOLVER.as_ref().map(Arc::clone);
+        let fallback = FALLBACK_RESOLVER.as_ref().map(Arc::clone);
         Box::pin(async move {
-            let resolver = resolver.ok_or("no DNS resolver could be built")?;
-            let lookup = resolver.lookup_ip(name.as_str()).await?;
+            let host = name.as_str();
+            let primary_err = match resolve_primary(host).await {
+                Ok(addrs) if !is_sinkhole_response(host, &addrs) => {
+                    let iter: Addrs = Box::new(addrs.into_iter());
+                    return Ok(iter);
+                }
+                Ok(_) => format!("primary DNS returned sinkhole address for {host}"),
+                Err(err) => err,
+            };
+
+            log::debug!(
+                "primary DNS lookup for {host} failed ({primary_err}); retrying with fallback public DNS"
+            );
+            let Some(fallback) = fallback else {
+                return Err(Box::new(std::io::Error::other(primary_err))
+                    as Box<dyn std::error::Error + Send + Sync>);
+            };
+            let lookup = fallback.lookup_ip(host).await.map_err(|fallback_err| {
+                log::warn!("fallback DNS lookup for {host} also failed: {fallback_err}");
+                Box::new(std::io::Error::other(primary_err))
+                    as Box<dyn std::error::Error + Send + Sync>
+            })?;
             let addrs: Addrs = Box::new(
                 lookup
                     .into_iter()
@@ -97,21 +156,13 @@ impl Resolve for FallbackResolver {
 }
 
 pub fn http_client_builder_base() -> reqwest::ClientBuilder {
-    let builder = reqwest::Client::builder()
+    reqwest::Client::builder()
+        .dns_resolver(Arc::new(FallbackResolver::new()))
         .tcp_nodelay(true)
         .tcp_keepalive(Some(std::time::Duration::from_secs(45)))
         .pool_idle_timeout(Some(std::time::Duration::from_secs(90)))
         .pool_max_idle_per_host(8)
-        .connect_timeout(std::time::Duration::from_secs(15));
-
-    // On Android the system resolver is provided by `netd` and is the only
-    // path that honours the device DNS configuration (and VPNs), so the
-    // host resolver is kept. Everywhere else the bundled public DNS fallback
-    // is used because `/etc/resolv.conf` is not always usable.
-    #[cfg(not(target_os = "android"))]
-    let builder = builder.dns_resolver(Arc::new(FallbackResolver::new()));
-
-    builder
+        .connect_timeout(std::time::Duration::from_secs(15))
 }
 
 pub fn http_client_builder() -> reqwest::ClientBuilder {
@@ -255,6 +306,30 @@ mod tests {
             resolver.options().ip_strategy,
             LookupIpStrategy::Ipv4AndIpv6
         );
+    }
+
+    #[tokio::test]
+    async fn fallback_resolver_builds_with_ipv4_and_ipv6() {
+        let resolver = build_fallback_resolver().expect("fallback resolver");
+        assert_eq!(
+            resolver.options().ip_strategy,
+            LookupIpStrategy::Ipv4AndIpv6
+        );
+    }
+
+    #[test]
+    fn sinkhole_detection_flags_blocked_public_hosts_only() {
+        let zero: SocketAddr = "0.0.0.0:0".parse().unwrap();
+        let loopback: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        let public: SocketAddr = "104.21.1.1:0".parse().unwrap();
+
+        assert!(is_sinkhole_response("4khdhub.one", &[]));
+        assert!(is_sinkhole_response("4khdhub.one", &[zero]));
+        assert!(is_sinkhole_response("4khdhub.one", &[loopback]));
+        assert!(!is_sinkhole_response("4khdhub.one", &[public]));
+        assert!(!is_sinkhole_response("4khdhub.one", &[zero, public]));
+        assert!(!is_sinkhole_response("localhost", &[loopback]));
+        assert!(!is_sinkhole_response("127.0.0.1", &[loopback]));
     }
 
     #[tokio::test]
