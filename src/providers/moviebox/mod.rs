@@ -108,21 +108,30 @@ impl crate::providers::ReleaseProvider for client::MovieBoxClient {
 
         let mut releases = Vec::new();
         let mut seen_urls = std::collections::HashSet::new();
+        let mut placeholders = 0usize;
+        let mut play_info_error = None;
 
-        if let Ok(json) = play_info_res {
-            for rel in adapt::moviebox_play_info_json_to_releases(
-                &json,
-                season,
-                episode,
-                self.user_agent(),
-            ) {
-                if let Some(url) = rel.direct_url() {
-                    let base = url.split('?').next().unwrap_or(url).to_string();
-                    if !base.is_empty() {
-                        seen_urls.insert(base);
+        match play_info_res {
+            Ok(json) => {
+                placeholders += placeholder_stream_count(&json);
+                for rel in adapt::moviebox_play_info_json_to_releases(
+                    &json,
+                    season,
+                    episode,
+                    self.user_agent(),
+                ) {
+                    if let Some(url) = rel.direct_url() {
+                        let base = url.split('?').next().unwrap_or(url).to_string();
+                        if !base.is_empty() && !seen_urls.insert(base) {
+                            continue;
+                        }
                     }
+                    releases.push(rel);
                 }
-                releases.push(rel);
+            }
+            Err(error) => {
+                log::warn!("moviebox play-info failed: {error}");
+                play_info_error = Some(error);
             }
         }
 
@@ -132,14 +141,18 @@ impl crate::providers::ReleaseProvider for client::MovieBoxClient {
                 .and_then(Value::as_array)
                 .cloned()
                 .unwrap_or_default(),
-            Err(_) if releases.is_empty() => {
+            Err(error) if releases.is_empty() => {
+                log::warn!("moviebox resource listing failed: {error}");
                 let page = episode.saturating_sub(1) / 20 + 1;
                 self.fetch_resource_page(id, season, episode, 0, page)
                     .await
                     .map_err(ProviderError::from)?
                     .0
             }
-            Err(_) => Vec::new(),
+            Err(error) => {
+                log::warn!("moviebox resource listing failed: {error}");
+                Vec::new()
+            }
         };
         for item in items {
             let mut rel = adapt::moviebox_resource_item_to_release(&item);
@@ -159,6 +172,7 @@ impl crate::providers::ReleaseProvider for client::MovieBoxClient {
                 let (Some(resource_id), Some(origin)) = (rel.resource_id.as_deref(), origin) else {
                     continue;
                 };
+                placeholders += 1;
                 let payload = match self.get_resource_position(id, resource_id, origin).await {
                     Ok(payload) => payload,
                     Err(error) => {
@@ -185,11 +199,10 @@ impl crate::providers::ReleaseProvider for client::MovieBoxClient {
         }
 
         if releases.is_empty() {
-            return Err(ProviderError::Unavailable(
-                "MovieBox returned no playable source for this title upstream. \
-                 Try the 4KHDHub or Dramachi provider."
-                    .to_string(),
-            ));
+            log::warn!(
+                "moviebox returned no playable files for {id} s{season}e{episode} ({placeholders} placeholder clips)"
+            );
+            return Err(empty_streams_error(placeholders, play_info_error));
         }
 
         releases.sort_by(|left, right| {
@@ -205,6 +218,41 @@ impl crate::providers::ReleaseProvider for client::MovieBoxClient {
 
 use client::{MovieBoxClient, ScraperError};
 use serde_json::{Value, json};
+
+pub const PLACEHOLDER_ONLY_MESSAGE: &str =
+    "MovieBox is serving a placeholder clip instead of this title";
+
+fn placeholder_stream_count(payload: &Value) -> usize {
+    payload
+        .get("data")
+        .unwrap_or(payload)
+        .get("streams")
+        .and_then(Value::as_array)
+        .map_or(0, |streams| {
+            streams
+                .iter()
+                .filter_map(|stream| stream.get("url").and_then(Value::as_str))
+                .filter(|url| adapt::is_deprecation_notice_url(url))
+                .count()
+        })
+}
+
+fn empty_streams_error(
+    placeholders: usize,
+    play_info_error: Option<ScraperError>,
+) -> ProviderError {
+    if placeholders > 0 {
+        ProviderError::Unavailable(PLACEHOLDER_ONLY_MESSAGE.to_string())
+    } else if let Some(error) = play_info_error {
+        ProviderError::from(error)
+    } else {
+        ProviderError::Unavailable(
+            "MovieBox returned no playable source for this title upstream. \
+             Try the 4KHDHub or Dramachi provider."
+                .to_string(),
+        )
+    }
+}
 
 impl MovieBoxClient {
     pub async fn get_resource_position(

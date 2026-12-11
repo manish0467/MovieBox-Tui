@@ -541,9 +541,7 @@ pub fn stream_item_to_release(
     let language = language.map(|l| crate::providers::models::clean_stream_text(&l));
 
     let mut headers = Vec::new();
-    if let Some(hints) = &stream.behavior_hints
-        && let Some(hdr_map) = &hints.headers
-    {
+    if let Some(hints) = &stream.behavior_hints {
         const ALLOWED_HEADERS: &[&str] = &[
             "user-agent",
             "referer",
@@ -553,9 +551,35 @@ pub fn stream_item_to_release(
             "accept",
             "accept-language",
         ];
-        for (k, v) in hdr_map {
+
+        let mut candidate_map = std::collections::HashMap::new();
+
+        if let Some(hdr_map) = &hints.headers {
+            for (k, v) in hdr_map {
+                candidate_map.insert(k.clone(), v.clone());
+            }
+        }
+
+        if let Some(proxy_val) = &hints.proxy_headers {
+            // Handle { "request": { "Referer": "...", "User-Agent": "..." } }
+            if let Some(req_map) = proxy_val.get("request").and_then(|v| v.as_object()) {
+                for (k, v) in req_map {
+                    if let Some(s) = v.as_str() {
+                        candidate_map.insert(k.clone(), s.to_string());
+                    }
+                }
+            } else if let Some(direct_map) = proxy_val.as_object() {
+                for (k, v) in direct_map {
+                    if let Some(s) = v.as_str() {
+                        candidate_map.insert(k.clone(), s.to_string());
+                    }
+                }
+            }
+        }
+
+        for (k, v) in candidate_map {
             if ALLOWED_HEADERS.contains(&k.to_ascii_lowercase().as_str()) {
-                headers.push((k.clone(), v.clone()));
+                headers.push((k, v));
             }
         }
     }

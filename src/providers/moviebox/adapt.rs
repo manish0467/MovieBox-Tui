@@ -489,6 +489,7 @@ pub fn moviebox_detector_json_to_releases(
     let Some(detectors) = data.get("resourceDetectors").and_then(|d| d.as_array()) else {
         return Vec::new();
     };
+    let subject_title = data.get("title").and_then(|t| t.as_str()).unwrap_or("");
 
     let mut releases = Vec::new();
 
@@ -509,8 +510,50 @@ pub fn moviebox_detector_json_to_releases(
             .unwrap_or("Direct")
             .to_string();
 
-        let Some(entries) = detector.get("resolutionList").and_then(|r| r.as_array()) else {
-            continue;
+        let single_entry;
+        let entries: &[serde_json::Value] = match detector
+            .get("resolutionList")
+            .and_then(|r| r.as_array())
+            .filter(|list| !list.is_empty())
+        {
+            Some(list) => list.as_slice(),
+            None => {
+                // Some detectors carry a single file (`downloadUrl` + `firstSize`)
+                // without a `resolutionList`.
+                let Some(download_url) = detector
+                    .get("downloadUrl")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                else {
+                    continue;
+                };
+                let source_link = detector
+                    .get("resourceLink")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let mut synthetic = serde_json::json!({
+                    "title": subject_title,
+                    "resourceLink": download_url,
+                    "se": 0,
+                    "ep": 0,
+                });
+                for (from, to) in [
+                    ("firstSize", "size"),
+                    ("codecName", "codecName"),
+                    ("resourceId", "resourceId"),
+                    ("uploadBy", "uploadBy"),
+                ] {
+                    if let Some(value) = detector.get(from) {
+                        synthetic[to] = value.clone();
+                    }
+                }
+                if let Some(res) = resolution_from_source_link(source_link) {
+                    synthetic["resolution"] = res.into();
+                }
+                single_entry = [synthetic];
+                &single_entry
+            }
         };
 
         for entry in entries {
@@ -665,6 +708,23 @@ pub fn moviebox_detector_json_to_releases(
     });
 
     releases
+}
+
+/// Reads the resolution from a source page link such as `.../Inception-480P-h265`.
+fn resolution_from_source_link(link: &str) -> Option<u64> {
+    let upper = link.to_ascii_uppercase();
+    let bytes = upper.as_bytes();
+    upper.match_indices('P').find_map(|(idx, _)| {
+        let start = bytes[..idx]
+            .iter()
+            .rposition(|b| !b.is_ascii_digit())
+            .map_or(0, |pos| pos + 1);
+        let digits = &upper[start..idx];
+        (3..=4)
+            .contains(&digits.len())
+            .then(|| digits.parse().ok())
+            .flatten()
+    })
 }
 
 /// The H5 CDN (`bcdnxw.hakunaymatata.com`) answers `429` unless the request
