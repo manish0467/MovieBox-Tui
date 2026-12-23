@@ -194,6 +194,12 @@ pub async fn download<F>(
 where
     F: FnMut(DownloadProgress),
 {
+    validate_download_url(url)?;
+    let lock_path = sidecar_path(destination, "part.lock");
+    // The lock belongs to the open descriptor, so a killed process cannot strand it.
+    let _lock = tokio::task::spawn_blocking(move || lock_destination(&lock_path))
+        .await
+        .map_err(std::io::Error::other)??;
     let partial = sidecar_path(destination, "part");
     let metadata_path = sidecar_path(destination, "part.json");
     let mut metadata = read_metadata(&metadata_path).await;
@@ -206,7 +212,11 @@ where
         let is_segmented_state = metadata.segments.is_some();
         if cancel.load(Ordering::Relaxed) {
             let paused_bytes = if is_segmented_state {
-                metadata.segment_progress.iter().sum()
+                metadata
+                    .segment_progress
+                    .iter()
+                    .copied()
+                    .fold(0u64, u64::saturating_add)
             } else {
                 file_len(&partial).await
             };
@@ -239,10 +249,25 @@ where
             }
         };
 
-        if response.status() == StatusCode::RANGE_NOT_SATISFIABLE && metadata.total == Some(offset)
-        {
-            finalize(&partial, &metadata_path, destination).await?;
-            return Ok(DownloadOutcome::Completed { bytes: offset });
+        if response.status() == StatusCode::RANGE_NOT_SATISFIABLE {
+            let remote = response
+                .headers()
+                .get(CONTENT_RANGE)
+                .and_then(|h| h.to_str().ok())
+                .and_then(|v| v.strip_prefix("bytes */"))
+                .and_then(|v| v.parse::<u64>().ok());
+            if offset > 0 && remote == Some(offset) && metadata.total == remote {
+                finalize(&partial, &metadata_path, destination).await?;
+                return Ok(DownloadOutcome::Completed { bytes: offset });
+            }
+            truncate(&partial).await?;
+            metadata = ResumeMetadata::default();
+            write_metadata(&metadata_path, &metadata).await?;
+            segmented_disabled = true;
+            last_error = Some(DownloadError::InvalidRange(
+                "resume rejected; partial reset".into(),
+            ));
+            continue;
         }
         if !response.status().is_success() {
             last_error = Some(DownloadError::Http(response.status()));
@@ -266,7 +291,7 @@ where
                     .get(CONTENT_RANGE)
                     .and_then(|value| value.to_str().ok())
                     .and_then(|cr| parse_content_range(cr).ok())
-                    .and_then(|(_, t)| t)
+                    .and_then(|(_, _, t)| t)
             } else {
                 response.content_length()
             };
@@ -322,8 +347,13 @@ where
                 .get(CONTENT_RANGE)
                 .and_then(|value| value.to_str().ok())
                 .ok_or_else(|| DownloadError::InvalidRange("Content-Range missing".into()))?;
-            let (start, total) = parse_content_range(content_range)?;
-            if start != offset {
+            let (start, end, total) = parse_content_range(content_range)?;
+            if start != offset
+                || total.is_none()
+                || response
+                    .content_length()
+                    .is_some_and(|len| len != end - start + 1)
+            {
                 return Err(DownloadError::InvalidRange(format!(
                     "requested byte {offset}, received {start}"
                 )));
@@ -338,8 +368,20 @@ where
         };
 
         if offset > 0
-            && let (Some(previous), Some(current)) = (metadata.total, response_total)
-            && previous != current
+            && (metadata
+                .total
+                .zip(response_total)
+                .is_some_and(|(a, b)| a != b)
+                || metadata
+                    .etag
+                    .as_ref()
+                    .zip(header_string(&response, ETAG).as_ref())
+                    .is_some_and(|(a, b)| a != b)
+                || metadata
+                    .last_modified
+                    .as_ref()
+                    .zip(header_string(&response, LAST_MODIFIED).as_ref())
+                    .is_some_and(|(a, b)| a != b))
         {
             truncate(&partial).await?;
             metadata = ResumeMetadata::default();
@@ -353,6 +395,9 @@ where
 
         if offset == 0 && file_len(&partial).await > 0 {
             truncate(&partial).await?;
+        }
+        if offset == 0 {
+            metadata = ResumeMetadata::default();
         }
         metadata.etag = header_string(&response, ETAG).or(metadata.etag);
         metadata.last_modified = header_string(&response, LAST_MODIFIED).or(metadata.last_modified);
@@ -680,8 +725,9 @@ async fn download_segment(
             .get(CONTENT_RANGE)
             .and_then(|value| value.to_str().ok())
             .ok_or_else(|| DownloadError::InvalidRange("Content-Range missing".into()))?;
-        let (received_start, received_total) = parse_content_range(content_range)?;
-        if received_start != requested_start || received_total != Some(total) {
+        let (received_start, received_end, received_total) = parse_content_range(content_range)?;
+        if received_start != requested_start || received_end != end || received_total != Some(total)
+        {
             return Err(DownloadError::InvalidRange(format!(
                 "worker requested {requested_start}-{end}/{total}, received {content_range}"
             )));
@@ -825,14 +871,37 @@ fn metadata_matches(previous: &ResumeMetadata, current: &ResumeMetadata) -> bool
     }
 }
 
-fn parse_content_range(value: &str) -> Result<(u64, Option<u64>), DownloadError> {
+pub fn validate_download_url(url: &str) -> Result<(), DownloadError> {
+    if reqwest::Url::parse(url)
+        .is_ok_and(|u| matches!(u.scheme(), "http" | "https") && u.has_host())
+    {
+        Ok(())
+    } else {
+        Err(DownloadError::InvalidRange(
+            "expected an HTTP(S) download URL".into(),
+        ))
+    }
+}
+
+fn lock_destination(path: &Path) -> std::io::Result<std::fs::File> {
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(path)?;
+    file.try_lock()?;
+    Ok(file)
+}
+
+/// Inclusive first and last bytes and, when advertised, the full representation size.
+pub fn parse_content_range(value: &str) -> Result<(u64, u64, Option<u64>), DownloadError> {
     let value = value
         .strip_prefix("bytes ")
         .ok_or_else(|| DownloadError::InvalidRange(value.into()))?;
     let (range, total) = value
         .split_once('/')
         .ok_or_else(|| DownloadError::InvalidRange(value.into()))?;
-    let (start, _) = range
+    let (start, end) = range
         .split_once('-')
         .ok_or_else(|| DownloadError::InvalidRange(value.into()))?;
     let start = start
@@ -847,7 +916,13 @@ fn parse_content_range(value: &str) -> Result<(u64, Option<u64>), DownloadError>
                 .map_err(|_| DownloadError::InvalidRange(value.into()))?,
         )
     };
-    Ok((start, total))
+    let end = end
+        .parse::<u64>()
+        .map_err(|_| DownloadError::InvalidRange(value.into()))?;
+    if end < start || total.is_some_and(|t| end >= t) {
+        return Err(DownloadError::InvalidRange(value.into()));
+    }
+    Ok((start, end, total))
 }
 
 fn sidecar_path(destination: &Path, suffix: &str) -> PathBuf {
@@ -896,7 +971,7 @@ async fn read_metadata(path: &Path) -> ResumeMetadata {
 
 async fn write_metadata(path: &Path, metadata: &ResumeMetadata) -> Result<(), std::io::Error> {
     let bytes = serde_json::to_vec(metadata).map_err(std::io::Error::other)?;
-    tokio::fs::write(path, bytes).await
+    crate::cache::atomic_write_file_async(path, &bytes).await
 }
 
 fn header_string(
@@ -922,19 +997,45 @@ mod tests {
 
     #[test]
     fn test_parse_content_range_valid() {
-        let (start, total) = parse_content_range("bytes 0-1023/2048").unwrap();
+        let (start, _, total) = parse_content_range("bytes 0-1023/2048").unwrap();
         assert_eq!(start, 0);
         assert_eq!(total, Some(2048));
 
-        let (start, total) = parse_content_range("bytes 500-999/*").unwrap();
+        let (start, _, total) = parse_content_range("bytes 500-999/*").unwrap();
         assert_eq!(start, 500);
         assert_eq!(total, None);
     }
 
     #[test]
     fn test_parse_content_range_invalid() {
+        assert!(parse_content_range("bytes 5-3/9").is_err());
+        assert!(parse_content_range("bytes 0-9/9").is_err());
+        assert!(validate_download_url("file:///tmp/video").is_err());
+        assert!(validate_download_url("https://example.org/video").is_ok());
         assert!(parse_content_range("invalid range").is_err());
         assert!(parse_content_range("bytes invalid").is_err());
+    }
+
+    #[test]
+    fn exclusive_writer_is_released_on_drop() {
+        let path = std::env::temp_dir().join(format!("moviebox-{}.lock", std::process::id()));
+        let writer = lock_destination(&path).unwrap();
+        assert!(lock_destination(&path).is_err());
+        drop(writer);
+        drop(lock_destination(&path).unwrap());
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn segment_partitions_are_contiguous_and_cover_the_file() {
+        for length in [17, 39, 1_048_579, u64::MAX] {
+            for count in 1..=MAX_SEGMENTS {
+                let ranges = segment_ranges(length, count);
+                assert_eq!(ranges[0].0, 0);
+                assert_eq!(ranges[count - 1].1, length - 1);
+                assert!(ranges.windows(2).all(|pair| pair[0].1 + 1 == pair[1].0));
+            }
+        }
     }
 
     #[test]
