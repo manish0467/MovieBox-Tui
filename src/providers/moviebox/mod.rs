@@ -62,46 +62,9 @@ impl crate::providers::ReleaseProvider for client::MovieBoxClient {
         season: usize,
         episode: usize,
     ) -> Result<Vec<crate::providers::models::Release>, ProviderError> {
-        // Movies still carry real links in
-        // `resourceDetectors[].resolutionList[]`, while `play-info` only
-        // returns the site trailer. Series detectors have an empty
-        // `resolutionList`, but the H5 play endpoint still returns the real
-        // signed MP4s. Keep the play-info/resources path as a last fallback
-        // for when upstream restores signed manifests.
-        let details = self.get_details(id).await.ok();
-        if let Some(details) = details.as_ref() {
-            let detector_releases = adapt::moviebox_detector_json_to_releases(
-                details,
-                season,
-                episode,
-                self.user_agent(),
-            );
-            if !detector_releases.is_empty() {
-                return Ok(detector_releases);
-            }
-
-            if let Some(detail_slug) = adapt::moviebox_detail_slug(details) {
-                match self.get_h5_play(id, season, episode, &detail_slug).await {
-                    Ok(h5_payload) => {
-                        let h5_releases = adapt::moviebox_h5_play_to_releases(
-                            &h5_payload,
-                            season,
-                            episode,
-                            self.user_agent(),
-                        );
-                        if !h5_releases.is_empty() {
-                            return Ok(h5_releases);
-                        }
-                    }
-                    Err(error) => {
-                        log::debug!("moviebox H5 play fallback failed: {error}");
-                    }
-                }
-            }
-        }
-
         let resource_path = episode_resource_path(id, season, episode);
-        let (play_info_res, resources_res) = tokio::join!(
+        let (details_res, play_info_res, resources_res) = tokio::join!(
+            self.get_details(id),
             self.get_play_info(id, season, episode),
             self.get(&resource_path)
         );
@@ -120,13 +83,7 @@ impl crate::providers::ReleaseProvider for client::MovieBoxClient {
                     episode,
                     self.user_agent(),
                 ) {
-                    if let Some(url) = rel.direct_url() {
-                        let base = url.split('?').next().unwrap_or(url).to_string();
-                        if !base.is_empty() && !seen_urls.insert(base) {
-                            continue;
-                        }
-                    }
-                    releases.push(rel);
+                    add_source(&mut releases, &mut seen_urls, rel);
                 }
             }
             Err(error) => {
@@ -135,6 +92,29 @@ impl crate::providers::ReleaseProvider for client::MovieBoxClient {
             }
         }
 
+        if let Ok(details) = details_res {
+            let mut files = adapt::moviebox_detector_json_to_releases(
+                &details,
+                season,
+                episode,
+                self.user_agent(),
+            );
+            // Keep the fork's H5 MP4 path for downloads even when native DASH is available.
+            if files.is_empty()
+                && let Some(slug) = adapt::moviebox_detail_slug(&details)
+                && let Ok(payload) = self.get_h5_play(id, season, episode, &slug).await
+            {
+                files = adapt::moviebox_h5_play_to_releases(
+                    &payload,
+                    season,
+                    episode,
+                    self.user_agent(),
+                );
+            }
+            for rel in files {
+                add_source(&mut releases, &mut seen_urls, rel);
+            }
+        }
         let items = match resources_res {
             Ok(payload) => payload
                 .get("list")
@@ -189,13 +169,7 @@ impl crate::providers::ReleaseProvider for client::MovieBoxClient {
                 };
                 rel = recovered;
             }
-            if let Some(url) = rel.direct_url() {
-                let base = url.split('?').next().unwrap_or(url).to_string();
-                if !base.is_empty() && !seen_urls.insert(base) {
-                    continue;
-                }
-            }
-            releases.push(rel);
+            add_source(&mut releases, &mut seen_urls, rel);
         }
 
         if releases.is_empty() {
@@ -206,9 +180,9 @@ impl crate::providers::ReleaseProvider for client::MovieBoxClient {
         }
 
         releases.sort_by(|left, right| {
-            right
-                .resolution_u64()
-                .cmp(&left.resolution_u64())
+            authenticated(right)
+                .cmp(&authenticated(left))
+                .then_with(|| right.resolution_u64().cmp(&left.resolution_u64()))
                 .then_with(|| right.size_bytes.cmp(&left.size_bytes))
         });
 
@@ -218,6 +192,37 @@ impl crate::providers::ReleaseProvider for client::MovieBoxClient {
 
 use client::{MovieBoxClient, ScraperError};
 use serde_json::{Value, json};
+
+fn authenticated(rel: &crate::providers::models::Release) -> bool {
+    rel.mirrors.iter().any(|m| {
+        m.headers
+            .iter()
+            .any(|(key, value)| key.eq_ignore_ascii_case("cookie") && !value.is_empty())
+    })
+}
+
+fn add_source(
+    releases: &mut Vec<crate::providers::models::Release>,
+    seen: &mut std::collections::HashSet<String>,
+    rel: crate::providers::models::Release,
+) {
+    let Some(url) = rel.direct_url() else { return };
+    let path = url.split('?').next().unwrap_or(url);
+    if path.is_empty() {
+        return;
+    }
+    if seen.insert(path.to_owned()) {
+        releases.push(rel);
+    } else if authenticated(&rel)
+        && let Some(old) = releases.iter_mut().find(|r| {
+            !authenticated(r)
+                && r.direct_url()
+                    .is_some_and(|u| u.split('?').next() == Some(path))
+        })
+    {
+        *old = rel;
+    }
+}
 
 pub const PLACEHOLDER_ONLY_MESSAGE: &str =
     "MovieBox is serving a placeholder clip instead of this title";
@@ -494,6 +499,27 @@ pub fn resource_page_path(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn duplicate_sources_keep_the_authenticated_mirror_in_either_order() {
+        let file: crate::providers::models::Release = serde_json::from_value(json!({
+            "provider": "moviebox", "filename": "film",
+            "mirrors": [{"label":"1080p","resolver_url":"https://cdn.example/film?old","direct_file":true}]
+        })).unwrap();
+        let mut signed = file.clone();
+        signed.mirrors[0].resolver_url = "https://cdn.example/film?new".into();
+        signed.mirrors[0]
+            .headers
+            .push(("Cookie".into(), "session=test".into()));
+        for pair in [[file.clone(), signed.clone()], [signed.clone(), file]] {
+            let mut seen = std::collections::HashSet::new();
+            let mut list = Vec::new();
+            for rel in pair {
+                add_source(&mut list, &mut seen, rel);
+            }
+            assert_eq!(list, vec![signed.clone()]);
+        }
+    }
 
     #[test]
     fn test_episode_resource_path_targets_exact_episode() {

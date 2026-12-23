@@ -296,12 +296,7 @@ impl MovieBoxService {
         if provider == ProviderKind::MovieBox
             && let Some(resource_id) = release.resource_id.as_deref()
             && let Some(fresh) = self
-                .refresh_moviebox_source(
-                    subject_id,
-                    resource_id,
-                    release.season.unwrap_or(0),
-                    release.episode.unwrap_or(0),
-                )
+                .refresh_moviebox_release(subject_id, resource_id, release)
                 .await
         {
             return Some(fresh);
@@ -316,6 +311,48 @@ impl MovieBoxService {
             source_label: mirror.label.clone(),
             max_height: Some(release.resolution_u64()).filter(|height| *height > 0),
         })
+    }
+
+    /// A detector file and a signed manifest can share a resource ID. Refresh
+    /// the selected kind so a file download never turns into a manifest.
+    pub async fn refresh_moviebox_release(
+        &self,
+        subject_id: &str,
+        resource_id: &str,
+        release: &crate::providers::models::Release,
+    ) -> Option<crate::providers::models::PlaybackSource> {
+        let season = release.season.unwrap_or(0);
+        let episode = release.episode.unwrap_or(0);
+        let signed = release.mirrors.iter().any(|m| {
+            m.headers
+                .iter()
+                .any(|(k, _)| k.eq_ignore_ascii_case("cookie"))
+                || m.resolver_url
+                    .split('?')
+                    .next()
+                    .is_some_and(|p| p.ends_with(".mpd"))
+        });
+        if !signed {
+            return self
+                .refresh_moviebox_source(subject_id, resource_id, season, episode)
+                .await;
+        }
+        let payload = self
+            .client
+            .get_play_info(subject_id, season, episode)
+            .await
+            .ok()?;
+        let releases = crate::providers::moviebox::adapt::moviebox_play_info_json_to_releases(
+            &payload,
+            season,
+            episode,
+            self.client.user_agent(),
+        );
+        Self::playback_source_from_release(releases.iter().find(|r| {
+            r.resource_id.as_deref() == Some(resource_id)
+                && r.quality == release.quality
+                && r.codec == release.codec
+        })?)
     }
 
     /// Re-resolves a MovieBox release to a fresh signed URL.

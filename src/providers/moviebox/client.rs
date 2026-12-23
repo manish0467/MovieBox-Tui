@@ -17,7 +17,7 @@ const HOST_POOL: &[&str] = &[
     "https://api.inmoviebox.com",
 ];
 
-const RETRY_STATUS_CODES: &[u16] = &[403, 406, 407, 429, 500, 502, 503, 504];
+const RETRY_STATUS_CODES: &[u16] = &[406, 407, 429, 500, 502, 503, 504];
 
 /// The H5 web frontend exposes the series play endpoint without the signed
 /// mobile API handshake. It is the fallback for series, whose subject details
@@ -113,14 +113,6 @@ impl MovieBoxClient {
             }
         }
 
-        if let Some(persisted) = load_persisted_session() {
-            if persisted.is_valid() {
-                let mut write_guard = self.session.write().unwrap_or_else(|e| e.into_inner());
-                *write_guard = Some(persisted.clone());
-                return Ok(persisted.token);
-            }
-        }
-
         let _guard = self.init_lock.lock().await;
 
         if let Some(session) = self
@@ -134,6 +126,14 @@ impl MovieBoxClient {
             }
         }
 
+        {
+            let mut current = self.session.write().unwrap_or_else(|e| e.into_inner());
+            if let Some(persisted) = load_persisted_session().filter(MovieBoxSession::is_valid) {
+                let token = persisted.token.clone();
+                *current = Some(persisted);
+                return Ok(token);
+            }
+        }
         let session = self.fetch_fresh_session().await?;
         let token = session.token.clone();
 
@@ -175,7 +175,15 @@ impl MovieBoxClient {
         clear_persisted_session();
     }
 
-    async fn absorb_x_user(&self, headers: &reqwest::header::HeaderMap) {
+    fn invalidate_if_matches(&self, token: &str) {
+        let mut session = self.session.write().unwrap_or_else(|e| e.into_inner());
+        if session.as_ref().is_some_and(|s| s.token == token) {
+            *session = None;
+            clear_persisted_session();
+        }
+    }
+
+    fn absorb_x_user(&self, headers: &reqwest::header::HeaderMap, sent: Option<&str>) {
         let Some(x_user_val) = headers.get("x-user") else {
             return;
         };
@@ -199,6 +207,9 @@ impl MovieBoxClient {
                 });
             let session = MovieBoxSession::from_token_and_payload(token.to_string(), uid);
             let mut write_guard = self.session.write().unwrap_or_else(|e| e.into_inner());
+            if write_guard.as_ref().map(|s| s.token.as_str()) != sent {
+                return;
+            }
             *write_guard = Some(session.clone());
             save_session(&session);
         }
@@ -257,13 +268,7 @@ impl MovieBoxClient {
             .await
         {
             Err(ScraperError::ApiStatus(401 | 403)) => {
-                self.invalidate_session();
-                let fresh_token = self.ensure_session().await?;
-                self.request_hosts(method, path_and_query, body, Some(&fresh_token))
-                    .await
-            }
-            Err(ScraperError::HostsExhausted) => {
-                self.invalidate_session();
+                self.invalidate_if_matches(&token);
                 let fresh_token = self.ensure_session().await?;
                 self.request_hosts(method, path_and_query, body, Some(&fresh_token))
                     .await
@@ -313,8 +318,13 @@ impl MovieBoxClient {
 
             match builder.send().await {
                 Ok(resp) => {
-                    self.absorb_x_user(resp.headers()).await;
                     let status = resp.status().as_u16();
+                    if matches!(status, 401 | 403) {
+                        return Err(ScraperError::ApiStatus(status));
+                    }
+                    if resp.status().is_success() {
+                        self.absorb_x_user(resp.headers(), auth_token);
+                    }
 
                     if RETRY_STATUS_CODES.contains(&status) {
                         log::warn!(
@@ -395,6 +405,18 @@ impl MovieBoxClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn late_forbidden_does_not_evict_a_new_session() {
+        let client = MovieBoxClient::new();
+        *client.session.write().unwrap() = Some(MovieBoxSession::new("new".into(), None, None));
+        client.invalidate_if_matches("old");
+        assert_eq!(
+            client.session.read().unwrap().as_ref().unwrap().token,
+            "new"
+        );
+        assert!(!RETRY_STATUS_CODES.contains(&403));
+    }
 
     #[tokio::test]
     async fn test_client_in_memory_session_reuse() {

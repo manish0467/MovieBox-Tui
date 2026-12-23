@@ -8,6 +8,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Refresh the rejected MovieBox session once on 403. Prefer signed play-info mirrors, retain detector/H5 files and refresh the selected source type.
+
 ## [0.1.31] - 2026-10-26
 
 ### Added
