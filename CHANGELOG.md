@@ -13,6 +13,7 @@
 - Refresh the rejected MovieBox session once on 403. Prefer signed play-info mirrors, retain detector/H5 files and refresh the selected source type.
 - Preserve distinct heights, codecs and languages on a shared manifest. Fail resolution if the selected MovieBox variant cannot be refreshed.
 - Lock each file during transfer, save resume metadata atomically, validate byte ranges and restart inconsistent partials. Enable release overflow checks.
+- Resume or combine HTTP ranges only when every response confirms the same strong ETag.
 
 ## [0.1.31] - 2026-10-26
 

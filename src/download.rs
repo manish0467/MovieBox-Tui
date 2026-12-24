@@ -1,6 +1,6 @@
 use reqwest::{
     Client, StatusCode,
-    header::{ACCEPT_RANGES, CONTENT_RANGE, ETAG, IF_RANGE, LAST_MODIFIED, RANGE},
+    header::{ACCEPT_RANGES, CONTENT_RANGE, ETAG, IF_RANGE, RANGE},
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -177,11 +177,24 @@ impl DownloadError {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct ResumeMetadata {
     etag: Option<String>,
-    last_modified: Option<String>,
     total: Option<u64>,
     segments: Option<usize>,
     #[serde(default)]
     segment_progress: Vec<u64>,
+}
+
+/// HTTP weak validators and modification dates cannot prove byte-for-byte identity.
+pub fn strong_etag(value: &str) -> bool {
+    value
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .is_some_and(|tag| {
+            !tag.is_empty() && tag.bytes().all(|b| b == 0x21 || (0x23..=0x7e).contains(&b))
+        })
+}
+
+fn response_etag(response: &reqwest::Response) -> Option<String> {
+    header_string(response, ETAG).filter(|tag| strong_etag(tag))
 }
 
 pub async fn download<F>(
@@ -203,6 +216,7 @@ where
     let partial = sidecar_path(destination, "part");
     let metadata_path = sidecar_path(destination, "part.json");
     let mut metadata = read_metadata(&metadata_path).await;
+    metadata.etag = metadata.etag.filter(|tag| strong_etag(tag));
     let started = Instant::now();
     let mut last_report = Instant::now() - Duration::from_secs(1);
     let mut last_error = None;
@@ -225,7 +239,7 @@ where
             });
         }
 
-        let mut offset = if is_segmented_state {
+        let mut offset = if is_segmented_state || metadata.etag.is_none() {
             0
         } else {
             file_len(&partial).await
@@ -233,7 +247,7 @@ where
         let mut request = client.get(url);
         if offset > 0 {
             request = request.header(RANGE, format!("bytes={offset}-"));
-            if let Some(validator) = metadata.etag.as_ref().or(metadata.last_modified.as_ref()) {
+            if let Some(validator) = metadata.etag.as_ref() {
                 request = request.header(IF_RANGE, validator);
             }
         } else if !segmented_disabled {
@@ -249,6 +263,7 @@ where
             }
         };
 
+        let current_tag = response_etag(&response);
         if response.status() == StatusCode::RANGE_NOT_SATISFIABLE {
             let remote = response
                 .headers()
@@ -256,7 +271,11 @@ where
                 .and_then(|h| h.to_str().ok())
                 .and_then(|v| v.strip_prefix("bytes */"))
                 .and_then(|v| v.parse::<u64>().ok());
-            if offset > 0 && remote == Some(offset) && metadata.total == remote {
+            if offset > 0
+                && remote == Some(offset)
+                && metadata.total == remote
+                && current_tag == metadata.etag
+            {
                 finalize(&partial, &metadata_path, destination).await?;
                 return Ok(DownloadOutcome::Completed { bytes: offset });
             }
@@ -295,11 +314,12 @@ where
             } else {
                 response.content_length()
             };
-            if let Some(total) = total_opt.filter(|&t| t >= SEGMENT_THRESHOLD) {
+            if let Some(total) =
+                total_opt.filter(|&t| t >= SEGMENT_THRESHOLD && current_tag.is_some())
+            {
                 let segments = segment_count(total);
                 let mut current_metadata = ResumeMetadata {
-                    etag: header_string(&response, ETAG),
-                    last_modified: header_string(&response, LAST_MODIFIED),
+                    etag: current_tag.clone(),
                     total: Some(total),
                     segments: Some(segments),
                     segment_progress: vec![0; segments],
@@ -372,22 +392,13 @@ where
                 .total
                 .zip(response_total)
                 .is_some_and(|(a, b)| a != b)
-                || metadata
-                    .etag
-                    .as_ref()
-                    .zip(header_string(&response, ETAG).as_ref())
-                    .is_some_and(|(a, b)| a != b)
-                || metadata
-                    .last_modified
-                    .as_ref()
-                    .zip(header_string(&response, LAST_MODIFIED).as_ref())
-                    .is_some_and(|(a, b)| a != b))
+                || current_tag != metadata.etag)
         {
             truncate(&partial).await?;
             metadata = ResumeMetadata::default();
             write_metadata(&metadata_path, &metadata).await?;
             last_error = Some(DownloadError::InvalidRange(
-                "remote file size changed; partial reset".into(),
+                "remote file identity changed; partial reset".into(),
             ));
             retry_delay(attempt).await;
             continue;
@@ -399,8 +410,7 @@ where
         if offset == 0 {
             metadata = ResumeMetadata::default();
         }
-        metadata.etag = header_string(&response, ETAG).or(metadata.etag);
-        metadata.last_modified = header_string(&response, LAST_MODIFIED).or(metadata.last_modified);
+        metadata.etag = current_tag;
         metadata.total = response_total.or(metadata.total);
         metadata.segments = None;
         metadata.segment_progress.clear();
@@ -538,7 +548,10 @@ where
     let downloaded = Arc::new(AtomicU64::new(initial));
     let (progress_sender, mut progress_receiver) = tokio::sync::mpsc::channel::<(u64, usize)>(128);
     let mut tasks = tokio::task::JoinSet::new();
-    let validator = metadata.etag.clone().or(metadata.last_modified.clone());
+    let validator = metadata
+        .etag
+        .clone()
+        .ok_or_else(|| DownloadError::InvalidRange("missing segment validator".into()))?;
 
     for (index, (start, end)) in ranges.iter().copied().enumerate() {
         let client = client.clone();
@@ -678,7 +691,7 @@ async fn download_segment(
     end: u64,
     total: u64,
     segment_written: Arc<AtomicU64>,
-    validator: Option<String>,
+    validator: String,
     cancel: Arc<AtomicBool>,
     progress: tokio::sync::mpsc::Sender<(u64, usize)>,
 ) -> Result<(), DownloadError> {
@@ -694,12 +707,10 @@ async fn download_segment(
             return Ok(());
         }
         let requested_start = start + existing;
-        let mut request = client
+        let request = client
             .get(url)
-            .header(RANGE, format!("bytes={requested_start}-{end}"));
-        if let Some(validator) = &validator {
-            request = request.header(IF_RANGE, validator);
-        }
+            .header(RANGE, format!("bytes={requested_start}-{end}"))
+            .header(IF_RANGE, &validator);
         let response = match request.send().await {
             Ok(response) => response,
             Err(error) => {
@@ -725,6 +736,11 @@ async fn download_segment(
             .get(CONTENT_RANGE)
             .and_then(|value| value.to_str().ok())
             .ok_or_else(|| DownloadError::InvalidRange("Content-Range missing".into()))?;
+        if response_etag(&response).as_ref() != Some(&validator) {
+            return Err(DownloadError::InvalidRange(
+                "segment validator changed".into(),
+            ));
+        }
         let (received_start, received_end, received_total) = parse_content_range(content_range)?;
         if received_start != requested_start || received_end != end || received_total != Some(total)
         {
@@ -860,15 +876,7 @@ fn metadata_matches(previous: &ResumeMetadata, current: &ResumeMetadata) -> bool
         return false;
     }
 
-    if let (Some(a), Some(b)) = (&previous.etag, &current.etag) {
-        return a == b;
-    }
-
-    match (&previous.last_modified, &current.last_modified) {
-        (Some(a), Some(b)) => a == b,
-        (None, None) => previous.etag.is_none() && current.etag.is_none(),
-        _ => false,
-    }
+    previous.etag.as_deref().is_some_and(strong_etag) && previous.etag == current.etag
 }
 
 pub fn validate_download_url(url: &str) -> Result<(), DownloadError> {
@@ -1017,6 +1025,22 @@ mod tests {
     }
 
     #[test]
+    fn only_strong_etags_allow_persisted_segments() {
+        let mut meta = ResumeMetadata {
+            total: Some(42),
+            segments: Some(2),
+            ..Default::default()
+        };
+        assert!(!metadata_matches(&meta, &meta));
+        for value in ["W/\"weak\"", "\"\"", "bad", "\"bad tag\"", "\"a\", \"b\""] {
+            meta.etag = Some(value.into());
+            assert!(!metadata_matches(&meta, &meta));
+        }
+        meta.etag = Some("\"stable\"".into());
+        assert!(metadata_matches(&meta, &meta));
+    }
+
+    #[test]
     fn exclusive_writer_is_released_on_drop() {
         let path = std::env::temp_dir().join(format!("moviebox-{}.lock", std::process::id()));
         let writer = lock_destination(&path).unwrap();
@@ -1109,7 +1133,7 @@ mod tests {
                         };
                         let slice = &data[start..=end];
                         let resp = format!(
-                            "HTTP/1.1 206 Partial Content\r\nAccept-Ranges: bytes\r\nContent-Range: bytes {start}-{end}/{total}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            "HTTP/1.1 206 Partial Content\r\nETag: \"test\"\r\nAccept-Ranges: bytes\r\nContent-Range: bytes {start}-{end}/{total}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                             slice.len()
                         );
                         let _ = socket.write_all(resp.as_bytes()).await;
@@ -1140,8 +1164,7 @@ mod tests {
         write_metadata(
             &meta_file,
             &ResumeMetadata {
-                etag: None,
-                last_modified: None,
+                etag: Some("\"test\"".into()),
                 total: Some(total_size as u64),
                 segments: Some(4),
                 segment_progress: vec![seg_len, 0, 0, 0],
@@ -1251,7 +1274,7 @@ mod tests {
                         e_str.parse().unwrap()
                     };
                     let resp = format!(
-                        "HTTP/1.1 206 Partial Content\r\nAccept-Ranges: bytes\r\nContent-Range: bytes {start}-{end}/{total}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        "HTTP/1.1 206 Partial Content\r\nETag: \"test\"\r\nAccept-Ranges: bytes\r\nContent-Range: bytes {start}-{end}/{total}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                         end - start + 1
                     );
                     if socket.write_all(resp.as_bytes()).await.is_err() {
