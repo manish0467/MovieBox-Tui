@@ -1268,7 +1268,10 @@ pub fn moviebox_play_info_json_to_releases(
                 filename,
                 quality: Some(res_label),
                 codec: codec.clone(),
-                language: None,
+                language: stream
+                    .get("language")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_owned),
                 size_bytes: scaled_size,
                 season: if season > 0 { Some(season) } else { None },
                 episode: if episode > 0 { Some(episode) } else { None },

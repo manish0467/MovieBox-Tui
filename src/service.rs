@@ -6,8 +6,39 @@ use crate::providers::Provider;
 use crate::providers::bdix::circleftp::CircleFtpClient;
 use crate::providers::bdix::dhakaflix::client::DhakaFlixClient;
 use crate::providers::fourkhdhub::FourKHdHubClient;
-use crate::providers::models::{CatalogItem, MediaDetails, ProviderError, ProviderKind};
+use crate::providers::models::{CatalogItem, MediaDetails, ProviderError, ProviderKind, Release};
 use crate::providers::moviebox::client::MovieBoxClient;
+
+fn moviebox_dash(release: &Release) -> bool {
+    release
+        .direct_url()
+        .and_then(|url| url.split(['?', '#']).next())
+        .is_some_and(|path| path.to_ascii_lowercase().ends_with(".mpd"))
+}
+
+fn moviebox_cookie(release: &Release) -> bool {
+    release.mirrors.first().is_some_and(|m| {
+        m.headers
+            .iter()
+            .any(|(k, v)| k.eq_ignore_ascii_case("cookie") && !v.is_empty())
+    })
+}
+
+fn same_moviebox_variant(listed: &Release, fresh: &Release) -> bool {
+    let same_resource = match listed.resource_id.as_deref().filter(|v| !v.is_empty()) {
+        Some(id) => fresh.resource_id.as_deref() == Some(id),
+        None => listed
+            .direct_url()
+            .zip(fresh.direct_url())
+            .is_some_and(|(a, b)| a.split(['?', '#']).next() == b.split(['?', '#']).next()),
+    };
+    same_resource
+        && listed.quality == fresh.quality
+        && listed.codec == fresh.codec
+        && listed.language == fresh.language
+        && moviebox_dash(listed) == moviebox_dash(fresh)
+        && (!moviebox_cookie(listed) || moviebox_cookie(fresh))
+}
 
 #[derive(Clone)]
 pub struct MovieBoxService {
@@ -293,13 +324,8 @@ impl MovieBoxService {
         subject_id: &str,
         release: &crate::providers::models::Release,
     ) -> Option<crate::providers::models::PlaybackSource> {
-        if provider == ProviderKind::MovieBox
-            && let Some(resource_id) = release.resource_id.as_deref()
-            && let Some(fresh) = self
-                .refresh_moviebox_release(subject_id, resource_id, release)
-                .await
-        {
-            return Some(fresh);
+        if provider == ProviderKind::MovieBox {
+            return self.refresh_moviebox_release(subject_id, release).await;
         }
 
         let mirror = release.mirrors.first()?;
@@ -318,41 +344,35 @@ impl MovieBoxService {
     pub async fn refresh_moviebox_release(
         &self,
         subject_id: &str,
-        resource_id: &str,
         release: &crate::providers::models::Release,
     ) -> Option<crate::providers::models::PlaybackSource> {
+        if subject_id.trim().is_empty() || release.provider != ProviderKind::MovieBox {
+            return None;
+        }
         let season = release.season.unwrap_or(0);
         let episode = release.episode.unwrap_or(0);
-        let signed = release.mirrors.iter().any(|m| {
-            m.headers
-                .iter()
-                .any(|(k, _)| k.eq_ignore_ascii_case("cookie"))
-                || m.resolver_url
-                    .split('?')
-                    .next()
-                    .is_some_and(|p| p.ends_with(".mpd"))
-        });
-        if !signed {
-            return self
-                .refresh_moviebox_source(subject_id, resource_id, season, episode)
-                .await;
-        }
-        let payload = self
-            .client
-            .get_play_info(subject_id, season, episode)
-            .await
-            .ok()?;
-        let releases = crate::providers::moviebox::adapt::moviebox_play_info_json_to_releases(
-            &payload,
-            season,
-            episode,
-            self.client.user_agent(),
-        );
-        Self::playback_source_from_release(releases.iter().find(|r| {
-            r.resource_id.as_deref() == Some(resource_id)
-                && r.quality == release.quality
-                && r.codec == release.codec
-        })?)
+        let releases = if moviebox_dash(release) || moviebox_cookie(release) {
+            let payload = self
+                .client
+                .get_play_info(subject_id, season, episode)
+                .await
+                .ok()?;
+            crate::providers::moviebox::adapt::moviebox_play_info_json_to_releases(
+                &payload,
+                season,
+                episode,
+                self.client.user_agent(),
+            )
+        } else {
+            // Includes resource-position and H5 files, not just the detector.
+            self.episode_streams(ProviderKind::MovieBox, subject_id, season, episode)
+                .await
+                .ok()?
+        };
+        let fresh = releases
+            .iter()
+            .find(|candidate| same_moviebox_variant(release, candidate))?;
+        Self::playback_source_from_release(fresh)
     }
 
     /// Re-resolves a MovieBox release to a fresh signed URL.
@@ -849,6 +869,30 @@ pub fn find_matching_resource_item(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn refresh_matches_the_selected_variant_without_reusing_the_signature() {
+        let listed: Release = serde_json::from_value(serde_json::json!({
+            "provider":"moviebox","filename":"film","quality":"720p",
+            "mirrors":[{"label":"DASH","resolver_url":"https://cdn.example/item.mpd?old",
+                "headers":[["Cookie","old"]]}]
+        }))
+        .unwrap();
+        let mut fresh = listed.clone();
+        fresh.mirrors[0].resolver_url = "https://cdn.example/item.mpd?new".into();
+        fresh.mirrors[0].headers[0].1 = "new".into();
+        assert!(same_moviebox_variant(&listed, &fresh));
+        fresh.quality = Some("480p".into());
+        assert!(!same_moviebox_variant(&listed, &fresh));
+        fresh.quality.clone_from(&listed.quality);
+        fresh.mirrors[0].headers.clear();
+        assert!(!same_moviebox_variant(&listed, &fresh));
+        let mut with_id = listed.clone();
+        with_id.resource_id = Some("1".into());
+        fresh = with_id.clone();
+        fresh.mirrors[0].resolver_url = "https://cdn.example/item.mp4".into();
+        assert!(!same_moviebox_variant(&with_id, &fresh));
+    }
 
     #[tokio::test]
     async fn test_decode_poster_caps_dimensions() {

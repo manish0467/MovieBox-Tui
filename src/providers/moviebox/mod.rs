@@ -70,7 +70,7 @@ impl crate::providers::ReleaseProvider for client::MovieBoxClient {
         );
 
         let mut releases = Vec::new();
-        let mut seen_urls = std::collections::HashSet::new();
+        let mut seen_urls = std::collections::HashMap::new();
         let mut placeholders = 0usize;
         let mut play_info_error = None;
 
@@ -201,9 +201,18 @@ fn authenticated(rel: &crate::providers::models::Release) -> bool {
     })
 }
 
+#[derive(Hash, Eq, PartialEq)]
+struct Variant {
+    path: String,
+    quality: Option<String>,
+    codec: Option<String>,
+    language: Option<String>,
+    resource: Option<String>,
+}
+
 fn add_source(
     releases: &mut Vec<crate::providers::models::Release>,
-    seen: &mut std::collections::HashSet<String>,
+    seen: &mut std::collections::HashMap<Variant, usize>,
     rel: crate::providers::models::Release,
 ) {
     let Some(url) = rel.direct_url() else { return };
@@ -211,16 +220,22 @@ fn add_source(
     if path.is_empty() {
         return;
     }
-    if seen.insert(path.to_owned()) {
+    // A single MPD can advertise several selectable heights and codecs. Only
+    // replace another copy of this variant when the new one carries cookies.
+    let key = Variant {
+        path: path.to_owned(),
+        quality: rel.quality.clone(),
+        codec: rel.codec.clone(),
+        language: rel.language.clone(),
+        resource: rel.resource_id.clone(),
+    };
+    if let Some(&index) = seen.get(&key) {
+        if authenticated(&rel) && !authenticated(&releases[index]) {
+            releases[index] = rel;
+        }
+    } else {
+        seen.insert(key, releases.len());
         releases.push(rel);
-    } else if authenticated(&rel)
-        && let Some(old) = releases.iter_mut().find(|r| {
-            !authenticated(r)
-                && r.direct_url()
-                    .is_some_and(|u| u.split('?').next() == Some(path))
-        })
-    {
-        *old = rel;
     }
 }
 
@@ -512,13 +527,35 @@ mod tests {
             .headers
             .push(("Cookie".into(), "session=test".into()));
         for pair in [[file.clone(), signed.clone()], [signed.clone(), file]] {
-            let mut seen = std::collections::HashSet::new();
+            let mut seen = std::collections::HashMap::new();
             let mut list = Vec::new();
             for rel in pair {
                 add_source(&mut list, &mut seen, rel);
             }
             assert_eq!(list, vec![signed.clone()]);
         }
+    }
+
+    #[test]
+    fn one_manifest_keeps_all_variants_but_not_duplicate_signatures() {
+        let mut seen = std::collections::HashMap::new();
+        let mut list = vec![];
+        for (quality, codec, language) in [
+            ("720p", "h264", "en"),
+            ("1080p", "h264", "en"),
+            ("720p", "h265", "en"),
+            ("720p", "h264", "es"),
+        ] {
+            for sig in ["first", "second"] {
+                let release = serde_json::from_value(json!({
+                    "provider":"moviebox", "filename":"film", "resource_id":"42",
+                    "quality": quality, "codec": codec, "language": language,
+                    "mirrors":[{"label":"DASH","resolver_url":format!("https://cdn.example/index.mpd?sig={sig}")}]
+                })).unwrap();
+                add_source(&mut list, &mut seen, release);
+            }
+        }
+        assert_eq!(list.len(), 4);
     }
 
     #[test]
