@@ -399,6 +399,7 @@ async fn test_tv_mode_search_isolated_to_channels() {
             stream_url: "https://example.com/deepto.m3u8".to_string(),
             group: "Bangla".to_string(),
             logo: "https://example.com/deepto.png".to_string(),
+            ..Default::default()
         },
         moviebox_tui::providers::tv::Channel {
             id: "ch2".to_string(),
@@ -406,6 +407,7 @@ async fn test_tv_mode_search_isolated_to_channels() {
             stream_url: "https://example.com/somoy.m3u8".to_string(),
             group: "Bangla".to_string(),
             logo: "https://example.com/somoy.png".to_string(),
+            ..Default::default()
         },
     ];
 
@@ -443,6 +445,7 @@ async fn test_tv_mode_no_provider_badge_and_single_clear_button() {
         stream_url: "https://example.com/deepto.m3u8".to_string(),
         group: "Bangla".to_string(),
         logo: "https://example.com/deepto.png".to_string(),
+        ..Default::default()
     }];
 
     app.state_mut().search_query.set_content("deepto");

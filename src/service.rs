@@ -138,11 +138,28 @@ impl MovieBoxService {
         r#type: &str,
         catalog_id: &str,
     ) -> Result<Vec<CatalogItem>, String> {
+        self.fetch_addon_catalog_with_extra(manifest_url, r#type, catalog_id, None)
+            .await
+    }
+
+    pub async fn fetch_addon_catalog_with_extra(
+        &self,
+        manifest_url: &str,
+        r#type: &str,
+        catalog_id: &str,
+        extra: Option<&str>,
+    ) -> Result<Vec<CatalogItem>, String> {
         let manifest_clone = manifest_url.to_string();
         let type_clone = r#type.to_string();
         let cat_id_clone = catalog_id.to_string();
+        let extra_clone = extra.map(str::to_string);
         if let Ok(Some(cached)) = tokio::task::spawn_blocking(move || {
-            crate::cache::get_addon_catalog_cache_typed(&manifest_clone, &type_clone, &cat_id_clone)
+            crate::cache::get_addon_catalog_cache_with_extra_typed(
+                &manifest_clone,
+                &type_clone,
+                &cat_id_clone,
+                extra_clone.as_deref(),
+            )
         })
         .await
         {
@@ -152,7 +169,7 @@ impl MovieBoxService {
         let base_url = crate::providers::addons::AddonClient::base_addon_url(manifest_url);
         let metas = self
             .addon_client
-            .fetch_catalog(&base_url, r#type, catalog_id, None)
+            .fetch_catalog(&base_url, r#type, catalog_id, extra)
             .await
             .map_err(|e| e.to_string())?;
 
@@ -164,12 +181,14 @@ impl MovieBoxService {
         let manifest_clone = manifest_url.to_string();
         let type_clone = r#type.to_string();
         let cat_id_clone = catalog_id.to_string();
+        let extra_clone = extra.map(str::to_string);
         let items_clone = items.clone();
         tokio::task::spawn_blocking(move || {
-            crate::cache::set_addon_catalog_cache_typed(
+            crate::cache::set_addon_catalog_cache_with_extra_typed(
                 &manifest_clone,
                 &type_clone,
                 &cat_id_clone,
+                extra_clone.as_deref(),
                 &items_clone,
             );
         });

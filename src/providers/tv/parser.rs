@@ -151,6 +151,13 @@ impl M3UParser {
                 if let Some(idx) = find_extinf_title_comma(line) {
                     current_channel.name = line[idx + 1..].trim().to_string();
                 }
+            } else if let Some(opt) = line
+                .strip_prefix("#EXTVLCOPT:")
+                .or_else(|| line.strip_prefix("#extvlcopt:"))
+            {
+                if let Some((key, value)) = parse_extvlcopt(opt) {
+                    current_channel.headers.push((key, value));
+                }
             } else if !line.starts_with('#') {
                 current_channel.stream_url = line.to_string();
                 if current_channel.id.is_empty() {
@@ -162,6 +169,30 @@ impl M3UParser {
 
         channels
     }
+}
+
+fn parse_extvlcopt(raw: &str) -> Option<(String, String)> {
+    let (key, value) = raw.split_once('=')?;
+    let header_name = match key.trim().to_ascii_lowercase().as_str() {
+        "http-user-agent" => "User-Agent",
+        "http-referrer" | "http-referer" => "Referer",
+        "http-origin" => "Origin",
+        _ => return None,
+    };
+    let trimmed = value.trim();
+    let unquoted = if trimmed.len() >= 2
+        && ((trimmed.starts_with('"') && trimmed.ends_with('"'))
+            || (trimmed.starts_with('\'') && trimmed.ends_with('\'')))
+    {
+        &trimmed[1..trimmed.len() - 1]
+    } else {
+        trimmed
+    };
+    let cleaned = unquoted.trim();
+    if cleaned.is_empty() || cleaned.contains(['\r', '\n']) {
+        return None;
+    }
+    Some((header_name.to_string(), cleaned.to_string()))
 }
 
 fn extract_attr_slice<'a>(line: &'a str, attr_name: &str) -> &'a str {
@@ -287,6 +318,42 @@ http://example.com/movie.m3u8
         assert_eq!(
             channels[0].stream_url,
             "https://live.example.com/sports.m3u8"
+        );
+        assert_eq!(
+            channels[0].headers,
+            vec![("User-Agent".to_string(), "CustomUA".to_string())]
+        );
+    }
+
+    #[test]
+    fn test_parse_m3u_extvlcopt_quoted_attributes() {
+        let parser = M3UParser::new();
+        let content = concat!(
+            "#EXTM3U\n",
+            "#EXTINF:-1 tvg-id=\"ch1\" group-title=\"Live\",Quoted Channel\n",
+            "#EXTVLCOPT:http-user-agent=\"Mozilla/5.0 (Linux; Android 14)\"\n",
+            "#EXTVLCOPT:http-referrer='https://player.example.com/embed?a=1&b=2'\n",
+            "#EXTVLCOPT:http-origin=\"https://player.example.com\"\n",
+            "https://live.example.com/quoted.m3u8\n",
+        );
+        let channels = parser.parse_m3u(content);
+        assert_eq!(channels.len(), 1);
+        assert_eq!(
+            channels[0].headers,
+            vec![
+                (
+                    "User-Agent".to_string(),
+                    "Mozilla/5.0 (Linux; Android 14)".to_string()
+                ),
+                (
+                    "Referer".to_string(),
+                    "https://player.example.com/embed?a=1&b=2".to_string()
+                ),
+                (
+                    "Origin".to_string(),
+                    "https://player.example.com".to_string()
+                ),
+            ]
         );
     }
 }

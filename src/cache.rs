@@ -112,6 +112,7 @@ pub fn md5_hex(value: &str) -> String {
 pub fn atomic_write_file(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).ok();
+        set_private_dir_permissions(parent);
     }
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -119,6 +120,7 @@ pub fn atomic_write_file(path: &std::path::Path, bytes: &[u8]) -> std::io::Resul
         .as_nanos();
     let temporary = path.with_extension(format!("tmp-{}-{stamp}", std::process::id()));
     write_durable(&temporary, bytes)?;
+    set_private_file_permissions(&temporary);
     match durable_replace(&temporary, path, &format!("{stamp}-f")) {
         Ok(()) => Ok(()),
         Err(error) => {
@@ -131,6 +133,7 @@ pub fn atomic_write_file(path: &std::path::Path, bytes: &[u8]) -> std::io::Resul
 pub fn atomic_write_cache_file(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).ok();
+        set_private_dir_permissions(parent);
     }
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -138,6 +141,7 @@ pub fn atomic_write_cache_file(path: &std::path::Path, bytes: &[u8]) -> std::io:
         .as_nanos();
     let temporary = path.with_extension(format!("tmp-{}-{stamp}", std::process::id()));
     fs::write(&temporary, bytes)?;
+    set_private_file_permissions(&temporary);
     if fs::rename(&temporary, path).is_ok() {
         return Ok(());
     }
@@ -194,6 +198,24 @@ fn durable_replace(
         ))),
     }
 }
+
+#[cfg(unix)]
+fn set_private_dir_permissions(path: &std::path::Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o700));
+}
+
+#[cfg(not(unix))]
+fn set_private_dir_permissions(_path: &std::path::Path) {}
+
+#[cfg(unix)]
+fn set_private_file_permissions(path: &std::path::Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+}
+
+#[cfg(not(unix))]
+fn set_private_file_permissions(_path: &std::path::Path) {}
 
 #[cfg(unix)]
 fn sync_parent_dir(path: &std::path::Path) {
@@ -451,8 +473,22 @@ pub fn set_homepage_cache_typed(
 }
 
 pub fn get_addon_catalog_path(manifest_url: &str, r_type: &str, catalog_id: &str) -> PathBuf {
+    get_addon_catalog_path_with_extra(manifest_url, r_type, catalog_id, None)
+}
+
+pub fn get_addon_catalog_path_with_extra(
+    manifest_url: &str,
+    r_type: &str,
+    catalog_id: &str,
+    extra: Option<&str>,
+) -> PathBuf {
     let mut path = get_provider_cache_dir(ProviderKind::Addons, "catalogs");
-    let hashed = md5_hex(&format!("{manifest_url}_{r_type}_{catalog_id}"));
+    let extra_norm = extra.map(str::trim).filter(|s| !s.is_empty());
+    let key = match extra_norm {
+        Some(ext) => format!("{manifest_url}_{r_type}_{catalog_id}_{ext}"),
+        None => format!("{manifest_url}_{r_type}_{catalog_id}"),
+    };
+    let hashed = md5_hex(&key);
     path.push(format!("catalog_{hashed}.cache"));
     path
 }
@@ -462,7 +498,16 @@ pub fn get_addon_catalog_cache_typed(
     r_type: &str,
     catalog_id: &str,
 ) -> Option<Vec<CatalogItem>> {
-    let path = get_addon_catalog_path(manifest_url, r_type, catalog_id);
+    get_addon_catalog_cache_with_extra_typed(manifest_url, r_type, catalog_id, None)
+}
+
+pub fn get_addon_catalog_cache_with_extra_typed(
+    manifest_url: &str,
+    r_type: &str,
+    catalog_id: &str,
+    extra: Option<&str>,
+) -> Option<Vec<CatalogItem>> {
+    let path = get_addon_catalog_path_with_extra(manifest_url, r_type, catalog_id, extra);
     get_typed_cache(&path, HOMEPAGE_CACHE_EXPIRY_SECS)
 }
 
@@ -472,7 +517,17 @@ pub fn set_addon_catalog_cache_typed(
     catalog_id: &str,
     items: &[CatalogItem],
 ) {
-    let path = get_addon_catalog_path(manifest_url, r_type, catalog_id);
+    set_addon_catalog_cache_with_extra_typed(manifest_url, r_type, catalog_id, None, items);
+}
+
+pub fn set_addon_catalog_cache_with_extra_typed(
+    manifest_url: &str,
+    r_type: &str,
+    catalog_id: &str,
+    extra: Option<&str>,
+    items: &[CatalogItem],
+) {
+    let path = get_addon_catalog_path_with_extra(manifest_url, r_type, catalog_id, extra);
     set_typed_cache(&path, HOMEPAGE_CACHE_EXPIRY_SECS, items);
 }
 
@@ -952,5 +1007,50 @@ mod tests {
             resource_id: Some("res1".to_string()),
         };
         assert_eq!(min_stream_cookie_expiry(&[release]), Some(1899999999));
+    }
+
+    #[test]
+    fn test_addon_catalog_cache_key_distinguishes_extra_params() {
+        let base = get_addon_catalog_path_with_extra(
+            "https://addon.example/manifest.json",
+            "movie",
+            "top",
+            None,
+        );
+        let blank = get_addon_catalog_path_with_extra(
+            "https://addon.example/manifest.json",
+            "movie",
+            "top",
+            Some("   "),
+        );
+        let skip = get_addon_catalog_path_with_extra(
+            "https://addon.example/manifest.json",
+            "movie",
+            "top",
+            Some("skip=20"),
+        );
+        let genre = get_addon_catalog_path_with_extra(
+            "https://addon.example/manifest.json",
+            "movie",
+            "top",
+            Some("genre=Action"),
+        );
+        assert_eq!(base, blank);
+        assert_ne!(base, skip);
+        assert_ne!(skip, genre);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_atomic_write_sets_private_unix_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("mb-perms-{}", std::process::id()));
+        let file = dir.join("entry.cache");
+        atomic_write_cache_file(&file, b"secret").unwrap();
+        let dir_mode = fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
+        let file_mode = fs::metadata(&file).unwrap().permissions().mode() & 0o777;
+        assert_eq!(dir_mode, 0o700);
+        assert_eq!(file_mode, 0o600);
+        let _ = fs::remove_dir_all(&dir);
     }
 }
