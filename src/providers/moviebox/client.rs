@@ -1,4 +1,6 @@
-use crate::providers::moviebox::crypto::build_signed_headers;
+use crate::providers::moviebox::crypto::{
+    DEFAULT_VIEWER_ADDRESS, build_signed_headers_with_viewer,
+};
 use crate::providers::moviebox::session::{
     MovieBoxSession, clear_persisted_session, load_persisted_session, save_session,
 };
@@ -18,13 +20,30 @@ const HOST_POOL: &[&str] = &[
 ];
 
 const RETRY_STATUS_CODES: &[u16] = &[406, 407, 429, 500, 502, 503, 504];
+const VIEWER_ADDRESS_ATTEMPTS: &[Option<&str>] = &[Some(DEFAULT_VIEWER_ADDRESS), None];
 
 /// The H5 web frontend exposes the series play endpoint without the signed
 /// mobile API handshake. It is the fallback for series, whose subject details
-/// detector only carries an empty `resolutionList`.
+/// detector only carries an empty `resolutionList`, and for full-length files
+/// when the mobile API withholds links or serves previews.
 const H5_HOST: &str = "https://h5.aoneroom.com";
 const H5_MOVIES_PATH: &str = "/movies/";
 const H5_PLAY_PATH: &str = "/wefeed-h5-bff/web/subject/play";
+const H5_BROWSER_VERSION: &str = "159";
+const H5_BROWSER_UA: &str = "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Mobile Safari/537.36";
+const H5_PLAYER_HEADERS: &[(&str, &str)] = &[
+    ("x-fetc-url", "h5sec\u{a0}"),
+    ("x-fetch-thief", "everyday\u{a0}"),
+];
+
+/// The TV backend issues full-length direct MP4s even when the mobile backend
+/// withholds them or serves a 15-minute preview. Its visitor session uses the
+/// same HMAC signing key as the mobile API.
+const TV_HOST: &str = "https://tv.aoneroom.com";
+const TV_VISITOR_LOGIN_PATH: &str = "/wefeed-tv-bff/user/visitor-login";
+const TV_PLAY_INFO_PATH: &str = "/wefeed-tv-bff/subject/play-info/v2";
+const TV_PACKAGE: &str = "com.community.mbox.tv";
+const TV_VERSION_CODE: u32 = 50040023;
 
 #[derive(thiserror::Error, Debug)]
 pub enum ScraperError {
@@ -45,9 +64,12 @@ pub struct MovieBoxClient {
     client: reqwest::Client,
     session: Arc<RwLock<Option<MovieBoxSession>>>,
     init_lock: Arc<tokio::sync::Mutex<()>>,
+    tv_token: Arc<RwLock<Option<String>>>,
+    tv_init_lock: Arc<tokio::sync::Mutex<()>>,
     active_base_idx: Arc<AtomicUsize>,
     user_agent: String,
     client_info: String,
+    tv_client_info: String,
     spoofed_ip: String,
 }
 
@@ -55,6 +77,57 @@ impl Default for MovieBoxClient {
     fn default() -> Self {
         Self::new()
     }
+}
+
+pub(super) fn h5_page(slug: &str) -> String {
+    format!("{H5_HOST}{H5_MOVIES_PATH}{slug}")
+}
+
+fn tv_client_info() -> String {
+    use rand::RngExt;
+    let mut rng = rand::rng();
+    let mut hex = |n: usize| {
+        (0..n)
+            .map(|_| format!("{:x}", rng.random_range(0..16)))
+            .collect::<String>()
+    };
+    format!(
+        r#"{{"device_id":"{}","os_version":"13","gaid":"{}-{}-{}-{}-{}","package_name":"{TV_PACKAGE}","version_code":{TV_VERSION_CODE}}}"#,
+        hex(32),
+        hex(8),
+        hex(4),
+        hex(4),
+        hex(4),
+        hex(12)
+    )
+}
+
+fn h5_answer_refused(json: &Value) -> bool {
+    let reason = json.get("reason").and_then(Value::as_str).unwrap_or("");
+    if reason == "UPGRADE_NOTICE" {
+        return true;
+    }
+    let data = json.get("data").unwrap_or(json);
+    if crate::providers::moviebox::adapt::is_upgrade_notice_payload(json) {
+        return true;
+    }
+    data["streams"].as_array().is_some_and(|streams| {
+        streams.iter().any(|stream| {
+            stream["vipLocked"].as_bool().unwrap_or(false)
+                && stream["url"].as_str().unwrap_or("").is_empty()
+        })
+    })
+}
+
+fn random_visitor_id() -> String {
+    use rand::RngExt;
+    let mut rng = rand::rng();
+    let mut hex = |n: usize| {
+        (0..n)
+            .map(|_| format!("{:x}", rng.random_range(0..16)))
+            .collect::<String>()
+    };
+    format!("{}-{}-{}-{}-{}", hex(8), hex(4), hex(4), hex(4), hex(12))
 }
 
 impl MovieBoxClient {
@@ -77,14 +150,18 @@ impl MovieBoxClient {
         let (user_agent, client_info) =
             crate::providers::moviebox::crypto::generate_client_info_and_ua();
         let spoofed_ip = crate::providers::moviebox::crypto::random_spoofed_ip();
+        let tv_client_info = tv_client_info();
 
         Self {
             client,
             session: Arc::new(RwLock::new(None)),
             init_lock: Arc::new(tokio::sync::Mutex::new(())),
+            tv_token: Arc::new(RwLock::new(None)),
+            tv_init_lock: Arc::new(tokio::sync::Mutex::new(())),
             active_base_idx: Arc::new(AtomicUsize::new(0)),
             user_agent,
             client_info,
+            tv_client_info,
             spoofed_ip,
         }
     }
@@ -224,14 +301,13 @@ impl MovieBoxClient {
         self.request("POST", path_and_query, Some(&body_str)).await
     }
 
-    /// Resolves a series episode through the H5 web play endpoint.
+    /// Resolves a title through the H5 web player endpoint.
     ///
-    /// The mobile `play-info` endpoint answers with the site trailer, and a
-    /// series detector has no `resolutionList`, but the H5 endpoint still
-    /// returns the real signed MP4s. It only does so when the request carries
-    /// the detail page as `Referer`, so `detail_slug` must be the last segment
-    /// of the subject's `detailUrl` (for example
-    /// `breaking-bad-ej6Bp0MCAo7`).
+    /// The H5 page identifier can be a listed title slug or the public
+    /// short code computed from the subject ID when no URL is listed.
+    /// Player-like headers and `streamSignType=1` unlock full-length
+    /// 1080p/4K files; a refused answer is retried with only the site's
+    /// required headers.
     pub async fn get_h5_play(
         &self,
         subject_id: &str,
@@ -239,20 +315,169 @@ impl MovieBoxClient {
         episode: usize,
         detail_slug: &str,
     ) -> Result<Value, ScraperError> {
-        let url =
+        let referer = h5_page(detail_slug);
+        let player_url = format!(
+            "{H5_HOST}{H5_PLAY_PATH}?subjectId={subject_id}&se={season}&ep={episode}\
+             &detailPath={detail_slug}&streamSignType=1"
+        );
+        let required_url =
             format!("{H5_HOST}{H5_PLAY_PATH}?subjectId={subject_id}&se={season}&ep={episode}");
-        let referer = format!("{H5_HOST}{H5_MOVIES_PATH}{detail_slug}");
-        let response = self
+
+        let mut data = match self.get_h5_response(&player_url, &referer, true).await {
+            Ok(json) if !h5_answer_refused(&json) => json,
+            Ok(_) | Err(ScraperError::ApiStatus(401 | 403)) => {
+                let fallback = self.get_h5_response(&required_url, &referer, false).await?;
+                if h5_answer_refused(&fallback) {
+                    return Err(ScraperError::ApiStatus(403));
+                }
+                fallback
+            }
+            Err(error) => return Err(error),
+        };
+        // Retain the page used by this lookup for the adapter, including
+        // callers that refresh H5 files outside the main episode resolver.
+        if let Some(object) = data.as_object_mut() {
+            object.insert("detailPath".into(), Value::String(detail_slug.into()));
+        }
+        Ok(data)
+    }
+
+    async fn get_h5_response(
+        &self,
+        url: &str,
+        referer: &str,
+        player_headers: bool,
+    ) -> Result<Value, ScraperError> {
+        let mut request = self
             .client
-            .get(&url)
-            .header(reqwest::header::USER_AGENT, &self.user_agent)
+            .get(url)
+            .header(
+                reqwest::header::USER_AGENT,
+                if player_headers {
+                    H5_BROWSER_UA
+                } else {
+                    &self.user_agent
+                },
+            )
             .header(reqwest::header::REFERER, referer)
             .header(reqwest::header::ACCEPT, "application/json")
-            .header("X-Client-Info", r#"{"timezone":"UTC"}"#)
-            .send()
-            .await?;
-
+            .header("X-Client-Info", r#"{"timezone":"UTC"}"#);
+        for (name, value) in H5_PLAYER_HEADERS {
+            request = request.header(*name, *value);
+        }
+        if player_headers {
+            request = request
+                .header("Origin", H5_HOST)
+                .header("Accept-Language", "en")
+                .header(
+                    "sec-ch-ua",
+                    format!("\"Chromium\";v=\"{H5_BROWSER_VERSION}\", \"Not/A)Brand\";v=\"8\""),
+                )
+                .header("sec-ch-ua-mobile", "?1")
+                .header("sec-ch-ua-platform", "\"Android\"")
+                .header("sec-fetch-dest", "empty")
+                .header("sec-fetch-mode", "cors")
+                .header("sec-fetch-site", "same-origin")
+                .header("x-no-high-risk-restrict", "0")
+                .header("x-request-lang", "en")
+                .header("x-source", "")
+                .header("x-u-aid", random_visitor_id())
+                .header("x-vip-restrict", "0");
+        }
+        let response = request.send().await?;
         self.parse_response(response).await
+    }
+
+    /// Resolves an episode through the MovieBox TV backend, which issues
+    /// full-length direct MP4s even when the mobile API returns previews.
+    pub async fn get_tv_play_info(
+        &self,
+        subject_id: &str,
+        season: usize,
+        episode: usize,
+    ) -> Result<Value, ScraperError> {
+        let query = if season == 0 && episode == 0 {
+            format!("?subjectId={subject_id}")
+        } else {
+            format!("?subjectId={subject_id}&se={season}&ep={episode}")
+        };
+        let url = format!("{TV_HOST}{TV_PLAY_INFO_PATH}{query}");
+        let token = self.tv_visitor_token().await?;
+        match self.send_tv_signed("GET", &url, None, Some(&token)).await {
+            Err(ScraperError::ApiStatus(401 | 403)) => {
+                *self.tv_token.write().unwrap_or_else(|e| e.into_inner()) = None;
+                let fresh = self.tv_visitor_token().await?;
+                self.send_tv_signed("GET", &url, None, Some(&fresh)).await
+            }
+            result => result,
+        }
+    }
+
+    async fn tv_visitor_token(&self) -> Result<String, ScraperError> {
+        if let Some(token) = self
+            .tv_token
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+        {
+            return Ok(token);
+        }
+        let _guard = self.tv_init_lock.lock().await;
+        if let Some(token) = self
+            .tv_token
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+        {
+            return Ok(token);
+        }
+        let url = format!("{TV_HOST}{TV_VISITOR_LOGIN_PATH}");
+        let json = self.send_tv_signed("POST", &url, Some("{}"), None).await?;
+        // `parse_response` already unwraps the `data` envelope.
+        let token = json
+            .get("token")
+            .or_else(|| json.get("data").and_then(|data| data.get("token")))
+            .and_then(Value::as_str)
+            .filter(|token| !token.trim().is_empty())
+            .ok_or(ScraperError::MissingToken)?
+            .to_owned();
+        *self.tv_token.write().unwrap_or_else(|e| e.into_inner()) = Some(token.clone());
+        Ok(token)
+    }
+
+    async fn send_tv_signed(
+        &self,
+        method: &str,
+        url: &str,
+        body: Option<&str>,
+        auth_token: Option<&str>,
+    ) -> Result<Value, ScraperError> {
+        for viewer_address in VIEWER_ADDRESS_ATTEMPTS {
+            let headers = build_signed_headers_with_viewer(
+                method,
+                url,
+                body,
+                auth_token,
+                &self.user_agent,
+                &self.tv_client_info,
+                &self.spoofed_ip,
+                *viewer_address,
+            );
+            let mut builder = match method {
+                "POST" => self.client.post(url),
+                _ => self.client.get(url),
+            };
+            builder = builder.headers(headers);
+            if let Some(body) = body {
+                builder = builder.body(body.to_string());
+            }
+            let response = builder.send().await?;
+            if response.status() == reqwest::StatusCode::FORBIDDEN && viewer_address.is_some() {
+                continue;
+            }
+            return self.parse_response(response).await;
+        }
+        Err(ScraperError::ApiStatus(403))
     }
 
     async fn request(
@@ -263,15 +488,59 @@ impl MovieBoxClient {
     ) -> Result<Value, ScraperError> {
         let token = self.ensure_session().await?;
 
-        match self
-            .request_hosts(method, path_and_query, body, Some(&token))
+        let mut last_error = ScraperError::ApiStatus(403);
+        for viewer_address in VIEWER_ADDRESS_ATTEMPTS {
+            match self
+                .request_hosts_with_viewer(
+                    method,
+                    path_and_query,
+                    body,
+                    Some(&token),
+                    *viewer_address,
+                )
+                .await
+            {
+                Err(error @ ScraperError::ApiStatus(403)) => last_error = error,
+                result => {
+                    return self
+                        .retry_stale_session(method, path_and_query, body, &token, result)
+                        .await;
+                }
+            }
+        }
+        self.retry_stale_session(method, path_and_query, body, &token, Err(last_error))
             .await
-        {
+    }
+
+    async fn retry_stale_session(
+        &self,
+        method: &str,
+        path_and_query: &str,
+        body: Option<&str>,
+        token: &str,
+        result: Result<Value, ScraperError>,
+    ) -> Result<Value, ScraperError> {
+        match result {
             Err(ScraperError::ApiStatus(401 | 403)) => {
-                self.invalidate_if_matches(&token);
+                self.invalidate_if_matches(token);
                 let fresh_token = self.ensure_session().await?;
-                self.request_hosts(method, path_and_query, body, Some(&fresh_token))
-                    .await
+                let mut last_error = ScraperError::ApiStatus(403);
+                for viewer_address in VIEWER_ADDRESS_ATTEMPTS {
+                    match self
+                        .request_hosts_with_viewer(
+                            method,
+                            path_and_query,
+                            body,
+                            Some(&fresh_token),
+                            *viewer_address,
+                        )
+                        .await
+                    {
+                        Err(error @ ScraperError::ApiStatus(403)) => last_error = error,
+                        result => return result,
+                    }
+                }
+                Err(last_error)
             }
             result => result,
         }
@@ -283,6 +552,24 @@ impl MovieBoxClient {
         path_and_query: &str,
         body: Option<&str>,
         auth_token: Option<&str>,
+    ) -> Result<Value, ScraperError> {
+        self.request_hosts_with_viewer(
+            method,
+            path_and_query,
+            body,
+            auth_token,
+            Some(DEFAULT_VIEWER_ADDRESS),
+        )
+        .await
+    }
+
+    async fn request_hosts_with_viewer(
+        &self,
+        method: &str,
+        path_and_query: &str,
+        body: Option<&str>,
+        auth_token: Option<&str>,
+        viewer_address: Option<&str>,
     ) -> Result<Value, ScraperError> {
         let start_idx = self.active_base_idx.load(Ordering::Relaxed);
         let mut backoff_ms: u64 = 50;
@@ -296,7 +583,7 @@ impl MovieBoxClient {
             let base = HOST_POOL[idx];
             let url = format!("{}{}", base, path_and_query);
 
-            let headers = build_signed_headers(
+            let headers = build_signed_headers_with_viewer(
                 method,
                 &url,
                 body,
@@ -304,6 +591,7 @@ impl MovieBoxClient {
                 &self.user_agent,
                 &self.client_info,
                 &self.spoofed_ip,
+                viewer_address,
             );
 
             let mut builder = match method {
@@ -471,5 +759,28 @@ mod tests {
             let res = h.await.expect("task join").expect("token result");
             assert_eq!(res, "concurrent_token");
         }
+    }
+
+    #[test]
+    fn test_viewer_attempts_start_fixed_then_stock() {
+        assert_eq!(VIEWER_ADDRESS_ATTEMPTS.len(), 2);
+        assert_eq!(VIEWER_ADDRESS_ATTEMPTS[0], Some(DEFAULT_VIEWER_ADDRESS));
+        assert_eq!(VIEWER_ADDRESS_ATTEMPTS[1], None);
+    }
+
+    #[test]
+    fn test_h5_refusal_detection() {
+        assert!(h5_answer_refused(
+            &serde_json::json!({"reason":"UPGRADE_NOTICE"})
+        ));
+        assert!(h5_answer_refused(&serde_json::json!({"data":{"streams":[
+            {"url":"","vipLocked":true}
+        ]}})));
+        assert!(h5_answer_refused(
+            &serde_json::json!({"data":{"raw":"aoneroom.com\\/other\\/"}})
+        ));
+        assert!(!h5_answer_refused(&serde_json::json!({"data":{"streams":[
+            {"url":"https://cdn.test/full.mp4","resolutions":"1080"}
+        ]}})));
     }
 }

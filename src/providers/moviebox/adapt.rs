@@ -3,6 +3,7 @@ use crate::providers::models::{
     ProviderMediaId, Release, Season, SourceMirror, SubtitleOption,
 };
 use base64::Engine;
+use serde_json::Value;
 pub fn captions_json_to_options(payload: &serde_json::Value) -> Vec<SubtitleOption> {
     let Some(captions) = payload
         .get("extCaptions")
@@ -727,9 +728,7 @@ fn resolution_from_source_link(link: &str) -> Option<u64> {
     })
 }
 
-/// The H5 CDN (`bcdnxw.hakunaymatata.com`) answers `429` unless the request
-/// says it comes from the official web player. Any path on this origin works;
-/// a movie page or the site root is enough.
+/// Legacy fallback for H5 payloads without a page identifier.
 pub const MOVIEBOX_H5_STREAM_REFERER: &str = "https://officialmoviebox.com/";
 
 /// Extracts the H5 detail slug from a subject-details payload.
@@ -739,15 +738,192 @@ pub const MOVIEBOX_H5_STREAM_REFERER: &str = "https://officialmoviebox.com/";
 /// endpoint wants that last segment in its `Referer`.
 pub fn moviebox_detail_slug(payload: &serde_json::Value) -> Option<String> {
     let data = payload.get("data").unwrap_or(payload);
-    ["detailUrl", "detailPath"].iter().find_map(|key| {
-        let raw = data.get(*key)?.as_str()?.trim();
-        if raw.is_empty() {
-            return None;
-        }
-        let path = raw.split(['?', '#']).next().unwrap_or(raw);
-        let slug = path.trim_end_matches('/').rsplit('/').next()?.trim();
-        (!slug.is_empty()).then(|| slug.to_string())
+    ["detailUrl", "detailPath"]
+        .iter()
+        .find_map(|key| {
+            let raw = data.get(*key)?.as_str()?.trim();
+            if raw.is_empty() {
+                return None;
+            }
+            let path = raw.split(['?', '#']).next().unwrap_or(raw);
+            let slug = path.trim_end_matches('/').rsplit('/').next()?.trim();
+            (!slug.is_empty()).then(|| slug.to_string())
+        })
+        .or_else(|| {
+            let id = data.get("subjectId")?;
+            match id {
+                serde_json::Value::String(text) => moviebox_subject_slug(text),
+                _ => moviebox_subject_slug(&id.as_u64()?.to_string()),
+            }
+        })
+}
+
+/// Public short detail paths encode the decimal subject ID in base 62,
+/// least significant digit first (see Morphe WebsiteFiles.computeDetailUrl).
+pub(super) fn moviebox_subject_slug(id: &str) -> Option<String> {
+    const DIGITS: &[u8; 62] = b"0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
+    if !id.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let mut value = id.parse::<i64>().ok()?;
+    let mut slug = String::with_capacity(11);
+    while value > 0 {
+        slug.push(char::from(DIGITS[(value % 62) as usize]));
+        value /= 62;
+    }
+    (!slug.is_empty()).then_some(slug)
+}
+
+/// Detects the upgrade-notice answer the H5 player returns when the title is
+/// withheld. The URL may appear plain or JSON-escaped (`aoneroom.com\/other\/`).
+pub fn is_upgrade_notice_payload(payload: &Value) -> bool {
+    let data = payload.get("data").unwrap_or(payload);
+    let text = data.to_string();
+    text.contains("aoneroom.com/other/")
+        || text.contains("aoneroom.com\\/other\\/")
+        || text.contains("aoneroom.com\\\\/other\\\\/")
+}
+
+/// Detects a short preview URL by a `/preview/` path segment, ignoring the
+/// query string and hostname (e.g. `?next=/preview/` is not a preview).
+pub fn is_preview_url(link: &str) -> bool {
+    url::Url::parse(link).ok().is_some_and(|parsed| {
+        parsed
+            .path_segments()
+            .is_some_and(|mut parts| parts.any(|part| part.eq_ignore_ascii_case("preview")))
     })
+}
+
+/// Parses the MovieBox TV BFF `play-info/v2` response into releases.
+///
+/// The TV backend returns full-length direct MP4s under `data.resources[]`
+/// when the mobile API withholds links or serves a 15-minute `/preview/` clip.
+/// Its CDN answers `429` when sent a `Referer`, so mirrors carry the app user
+/// agent only. Several advertised heights can share one MP4; deduplicating by
+/// path keeps the lowest truthful height for that file.
+pub fn moviebox_tv_play_info_to_releases(
+    payload: &serde_json::Value,
+    season: usize,
+    episode: usize,
+    user_agent: &str,
+) -> Vec<Release> {
+    let data = payload.get("data").unwrap_or(payload);
+    let Some(resources) = data.get("resources").and_then(|r| r.as_array()) else {
+        return Vec::new();
+    };
+    let title = data
+        .get("title")
+        .and_then(|value| value.as_str())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or("MovieBox TV");
+
+    let mut by_height = std::collections::BTreeMap::new();
+    for row in resources {
+        let Some(url) = row
+            .get("url")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|url| !url.is_empty())
+            .filter(|url| !is_preview_url(url) && !is_trailer_or_notice_url(url))
+        else {
+            continue;
+        };
+        if (season != 0 || episode != 0)
+            && row
+                .get("se")
+                .and_then(Value::as_u64)
+                .is_some_and(|se| se != season as u64)
+        {
+            continue;
+        }
+        if (season != 0 || episode != 0)
+            && row
+                .get("ep")
+                .and_then(Value::as_u64)
+                .is_some_and(|ep| ep != episode as u64)
+        {
+            continue;
+        }
+        let height = row
+            .get("resolution")
+            .and_then(Value::as_str)
+            .and_then(|text| {
+                let digits = text.trim().trim_end_matches(['p', 'P']);
+                (digits.len() == 3 || digits.len() == 4)
+                    .then(|| digits.parse::<u64>().ok())
+                    .flatten()
+            });
+        let Some(height) = height else { continue };
+        let duration = row
+            .get("duration")
+            .and_then(Value::as_u64)
+            .unwrap_or_default();
+        let entry = by_height.entry(height).or_insert((duration, row, url));
+        if duration > entry.0 {
+            *entry = (duration, row, url);
+        }
+    }
+
+    let mut by_path: std::collections::BTreeMap<String, (u64, Release)> =
+        std::collections::BTreeMap::new();
+    for (height, (duration, row, url)) in by_height {
+        let path = url.split(['?', '#']).next().unwrap_or(url).to_owned();
+        if by_path
+            .get(&path)
+            .is_some_and(|(longest, _)| duration <= *longest)
+        {
+            continue;
+        }
+        let resource_id = row.get("resourceId").and_then(|value| {
+            if let Some(number) = value.as_i64() {
+                Some(number.to_string())
+            } else if let Some(number) = value.as_u64() {
+                Some(number.to_string())
+            } else {
+                value.as_str().map(str::to_owned)
+            }
+        });
+        let codec = row
+            .get("codec")
+            .or_else(|| row.get("codecName"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned);
+        let quality = format!("{height}p");
+        let filename = if season > 0 || episode > 0 {
+            format!("{title} S{season:02}E{episode:02} {quality} ({duration}s)")
+        } else {
+            format!("{title} {quality} ({duration}s)")
+        };
+        let release = Release {
+            provider: ProviderKind::MovieBox,
+            filename,
+            quality: Some(quality),
+            codec,
+            language: None,
+            size_bytes: None,
+            season: Some(season),
+            episode: Some(episode),
+            mirrors: vec![SourceMirror {
+                label: "MovieBox TV".to_string(),
+                resolver_url: url.to_owned(),
+                headers: vec![("User-Agent".to_string(), user_agent.to_string())],
+                direct_file: true,
+            }],
+            resource_id,
+        };
+        by_path.insert(path, (duration, release));
+    }
+    let mut releases: Vec<Release> = by_path.into_values().map(|(_, release)| release).collect();
+    releases.sort_by(|left, right| {
+        right
+            .resolution_u64()
+            .cmp(&left.resolution_u64())
+            .then_with(|| right.filename.cmp(&left.filename))
+    });
+    releases
 }
 
 /// Parses the H5 web play response into releases.
@@ -764,9 +940,23 @@ pub fn moviebox_h5_play_to_releases(
     user_agent: &str,
 ) -> Vec<Release> {
     let data = payload.get("data").unwrap_or(payload);
+    if is_upgrade_notice_payload(payload) {
+        return Vec::new();
+    }
     let Some(streams) = data.get("streams").and_then(|s| s.as_array()) else {
         return Vec::new();
     };
+
+    let referer = data
+        .get("detailPath")
+        .and_then(serde_json::Value::as_str)
+        .filter(|s| {
+            !s.is_empty()
+                && s.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        })
+        .map(super::client::h5_page)
+        .unwrap_or_else(|| MOVIEBOX_H5_STREAM_REFERER.to_owned());
 
     let title = data
         .get("title")
@@ -781,7 +971,7 @@ pub fn moviebox_h5_play_to_releases(
             .and_then(|u| u.as_str())
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .filter(|s| !is_trailer_or_notice_url(s))
+            .filter(|s| !is_trailer_or_notice_url(s) && !is_preview_url(s))
         else {
             continue;
         };
@@ -870,10 +1060,7 @@ pub fn moviebox_h5_play_to_releases(
                 label: "MovieBox H5".to_string(),
                 resolver_url: link.to_string(),
                 headers: vec![
-                    (
-                        "Referer".to_string(),
-                        MOVIEBOX_H5_STREAM_REFERER.to_string(),
-                    ),
+                    ("Referer".to_string(), referer.clone()),
                     ("User-Agent".to_string(), user_agent.to_string()),
                 ],
                 direct_file: true,
@@ -2031,6 +2218,26 @@ mod tests {
     }
 
     #[test]
+    fn h5_files_keep_their_lookup_page_and_user_agent() {
+        let mut payload = h5_play_payload();
+        payload["data"]["detailPath"] = json!("series-abc123");
+        let files = moviebox_h5_play_to_releases(&payload, 3, 3, "Test UA");
+        assert_eq!(files.len(), 2);
+        for file in files {
+            assert_eq!(
+                file.mirrors[0].headers,
+                vec![
+                    (
+                        "Referer".into(),
+                        "https://h5.aoneroom.com/movies/series-abc123".into()
+                    ),
+                    ("User-Agent".into(), "Test UA".into()),
+                ]
+            );
+        }
+    }
+
+    #[test]
     fn test_h5_play_json_to_releases_skips_the_placeholder_trailer() {
         let mut payload = h5_play_payload();
         payload["data"]["streams"] = json!([
@@ -2049,6 +2256,27 @@ mod tests {
             releases.is_empty(),
             "the site trailer must never become a playable release"
         );
+    }
+
+    #[test]
+    fn detail_slug_falls_back_to_public_subject_code() {
+        for (id, expected) in [
+            (json!("267563007482495928"), "kAJr3NmrLj"),
+            (json!(2083555713015579720_i64), "Icj9nKQHUt2"),
+            (json!("62"), "01"),
+        ] {
+            let payload = json!({"data":{"subjectId":id, "detailUrl":"  "}});
+            assert_eq!(moviebox_detail_slug(&payload).as_deref(), Some(expected));
+        }
+        let listed = json!({"subjectId":"62","detailPath":"/detail/listed?x=1"});
+        assert_eq!(moviebox_detail_slug(&listed).as_deref(), Some("listed"));
+    }
+
+    #[test]
+    fn invalid_subject_ids_do_not_produce_detail_paths() {
+        for id in ["", "0", "-3", "+3", "12/path", "9223372036854775808"] {
+            assert_eq!(moviebox_subject_slug(id), None);
+        }
     }
 
     #[test]
@@ -2298,5 +2526,55 @@ mod tests {
         let releases = moviebox_resource_json_to_releases(&payload);
         assert_eq!(releases.len(), 1);
         assert_eq!(releases[0].filename, "Valid Stream");
+    }
+
+    #[test]
+    fn tv_play_info_keeps_longest_unique_files_and_drops_previews() {
+        let payload = json!({"data": {"title": "From [Hindi]", "streams": [], "resources": [
+            {"url":"https://bcdnt.hakunaymatata.com/a/preview/clip.mp4?sign=1","duration":900,
+             "resolution":"1080p","codec":"h264","se":3,"ep":3,"resourceId":"1"},
+            {"url":"https://bcdnt.hakunaymatata.com/a/360.mp4?sign=2","duration":2860,
+             "resolution":"360p","codec":"h264","se":3,"ep":3,"resourceId":"2"},
+            {"url":"https://bcdnt.hakunaymatata.com/a/480.mp4?sign=3","duration":900,
+             "resolution":"480p","codec":"h264","se":3,"ep":3,"resourceId":"3"},
+            {"url":"https://bcdnt.hakunaymatata.com/a/480.mp4?sign=4","duration":2860,
+             "resolution":"1080p","codec":"h264","se":3,"ep":3,"resourceId":"4"},
+            {"url":"https://bcdnt.hakunaymatata.com/a/other-ep.mp4?sign=5","duration":2800,
+             "resolution":"720p","codec":"h264","se":3,"ep":4,"resourceId":"5"}
+        ]}});
+        let releases = moviebox_tv_play_info_to_releases(&payload, 3, 3, "TestAgent");
+        assert_eq!(releases.len(), 2);
+        assert_eq!(releases[0].quality.as_deref(), Some("1080p"));
+        assert_eq!(releases[0].resource_id.as_deref(), Some("4"));
+        assert_eq!(releases[0].filename, "From [Hindi] S03E03 1080p (2860s)");
+        assert_eq!(releases[1].quality.as_deref(), Some("360p"));
+        assert_eq!(releases[1].resource_id.as_deref(), Some("2"));
+        for release in &releases {
+            assert_eq!(release.mirrors[0].label, "MovieBox TV");
+            assert_eq!(
+                release.mirrors[0].headers,
+                vec![("User-Agent".into(), "TestAgent".into())]
+            );
+        }
+    }
+
+    #[test]
+    fn h5_payload_rejects_upgrade_notice_and_preview_links() {
+        let notice = json!({"data":{"streams":[
+            {"url":"https://macdn.aoneroom.com/other/2026/10/10/80da.mp4","resolutions":"1080"}
+        ]}});
+        assert!(moviebox_h5_play_to_releases(&notice, 3, 3, "TestAgent").is_empty());
+
+        let escaped = json!({"data":{"streams":[],"reason":"r","raw":"aoneroom.com\\/other\\/"}});
+        assert!(moviebox_h5_play_to_releases(&escaped, 3, 3, "TestAgent").is_empty());
+
+        let preview = json!({"data":{"streams":[
+            {"url":"https://cdn.test/preview/clip.mp4?res=/preview/","resolutions":"1080"}
+        ]}});
+        assert!(moviebox_h5_play_to_releases(&preview, 3, 3, "TestAgent").is_empty());
+        assert!(is_preview_url("https://cdn.test/a/PREVIEW/b.mpd?x=1"));
+        assert!(!is_preview_url(
+            "https://cdn.test/previews/b.mpd?next=/preview/a"
+        ));
     }
 }

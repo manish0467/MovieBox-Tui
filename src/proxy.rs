@@ -510,7 +510,7 @@ async fn handle_connection(
         if let Some(range) = range_header {
             req = req.header("Range", range);
         }
-        let upstream_res = match req.send().await {
+        let upstream_res = match crate::net::send_media_read(req).await {
             Ok(res) => res,
             Err(e) => {
                 let body = format!("Gateway Error: {e}");
@@ -944,6 +944,7 @@ fn format_proxy_response_headers(
             || name_str.eq_ignore_ascii_case("content-length")
             || name_str.eq_ignore_ascii_case("content-range")
             || name_str.eq_ignore_ascii_case("accept-ranges")
+            || name_str.eq_ignore_ascii_case("retry-after")
         {
             if let Ok(val_str) = header_val.to_str() {
                 out.extend_from_slice(format!("{name_str}: {val_str}\r\n").as_bytes());

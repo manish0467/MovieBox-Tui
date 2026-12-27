@@ -272,9 +272,97 @@ pub fn open_external_url(url: &str) -> std::io::Result<()> {
     }
     open::that(url)
 }
+
+/// Send a media GET/HEAD, retrying a short rate limit just once. Leave
+/// longer waits and HTTP dates to the caller instead of retrying early.
+pub(crate) async fn send_media_read(
+    request: reqwest::RequestBuilder,
+) -> reqwest::Result<reqwest::Response> {
+    let retry = request.try_clone();
+    let response = request.send().await?;
+    if response.status() != reqwest::StatusCode::TOO_MANY_REQUESTS {
+        return Ok(response);
+    }
+    let wait = media_retry_seconds(response.headers().get(reqwest::header::RETRY_AFTER));
+    let (Some(seconds), Some(retry)) = (wait, retry) else {
+        return Ok(response);
+    };
+    drop(response);
+    tokio::time::sleep(std::time::Duration::from_secs(seconds)).await;
+    retry.send().await
+}
+
+fn media_retry_seconds(value: Option<&reqwest::header::HeaderValue>) -> Option<u64> {
+    let seconds = match value {
+        None => 2,
+        Some(v) => v.to_str().ok()?.trim().parse::<u64>().ok()?,
+    };
+    (seconds <= 5).then_some(seconds.max(2))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rate_limit_never_shortens_a_server_wait() {
+        use reqwest::header::HeaderValue;
+        assert_eq!(media_retry_seconds(None), Some(2));
+        assert_eq!(
+            media_retry_seconds(Some(&HeaderValue::from_static("4"))),
+            Some(4)
+        );
+        for value in ["60", "Wed, 21 Oct 2037 07:28:00 GMT", "bad"] {
+            assert_eq!(
+                media_retry_seconds(Some(&HeaderValue::from_static(value))),
+                None
+            );
+        }
+    }
+
+    async fn check_media_retry(second: u16) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            for status in [429, second] {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut buf = Vec::new();
+                while !buf.ends_with(b"\r\n\r\n") {
+                    assert_ne!(stream.read_buf(&mut buf).await.unwrap(), 0);
+                }
+                let req = String::from_utf8(buf).unwrap().to_ascii_lowercase();
+                assert!(req.contains("range: bytes=100-100"));
+                assert!(req.contains("referer: https://example.test/title"));
+                let reply = if status == 206 {
+                    "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 100-100/201\r\nContent-Length: 1\r\nConnection: close\r\n\r\nX"
+                } else {
+                    "HTTP/1.1 429 Too Many Requests\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                };
+                stream.write_all(reply.as_bytes()).await.unwrap();
+            }
+        });
+        let req = reqwest::Client::new()
+            .get(format!("http://{addr}/video"))
+            .header("Range", "bytes=100-100")
+            .header("Referer", "https://example.test/title");
+        let response = send_media_read(req).await.unwrap();
+        assert_eq!(response.status(), second);
+        if second == 206 {
+            assert_eq!(response.bytes().await.unwrap().as_ref(), b"X");
+        }
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn media_retry_preserves_range_and_headers() {
+        check_media_retry(206).await;
+    }
+
+    #[tokio::test]
+    async fn media_retry_stops_after_second_429() {
+        check_media_retry(429).await;
+    }
 
     #[test]
     fn fallback_config_contains_public_resolvers() {

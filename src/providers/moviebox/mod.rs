@@ -2,6 +2,7 @@ pub mod adapt;
 pub mod client;
 pub mod crypto;
 pub mod session;
+mod stream_validation;
 pub mod title;
 
 pub use title::clean_moviebox_title;
@@ -69,6 +70,7 @@ impl crate::providers::ReleaseProvider for client::MovieBoxClient {
             self.get(&resource_path)
         );
 
+        let mut evidence = stream_validation::Evidence::default();
         let mut releases = Vec::new();
         let mut seen_urls = std::collections::HashMap::new();
         let mut placeholders = 0usize;
@@ -76,6 +78,7 @@ impl crate::providers::ReleaseProvider for client::MovieBoxClient {
 
         match play_info_res {
             Ok(json) => {
+                evidence.streams(&json);
                 placeholders += placeholder_stream_count(&json);
                 for rel in adapt::moviebox_play_info_json_to_releases(
                     &json,
@@ -92,28 +95,23 @@ impl crate::providers::ReleaseProvider for client::MovieBoxClient {
             }
         }
 
-        if let Ok(details) = details_res {
-            let mut files = adapt::moviebox_detector_json_to_releases(
-                &details,
-                season,
-                episode,
-                self.user_agent(),
-            );
-            // Keep the fork's H5 MP4 path for downloads even when native DASH is available.
-            if files.is_empty()
-                && let Some(slug) = adapt::moviebox_detail_slug(&details)
-                && let Ok(payload) = self.get_h5_play(id, season, episode, &slug).await
-            {
-                files = adapt::moviebox_h5_play_to_releases(
-                    &payload,
+        if let Ok(resources) = &resources_res {
+            evidence.listing(resources, season, episode);
+        }
+        let details = details_res.as_ref().ok();
+        let files = details
+            .map(|details| {
+                evidence.details(details, season, episode);
+                adapt::moviebox_detector_json_to_releases(
+                    details,
                     season,
                     episode,
                     self.user_agent(),
-                );
-            }
-            for rel in files {
-                add_source(&mut releases, &mut seen_urls, rel);
-            }
+                )
+            })
+            .unwrap_or_default();
+        for rel in files {
+            add_source(&mut releases, &mut seen_urls, rel);
         }
         let items = match resources_res {
             Ok(payload) => payload
@@ -121,7 +119,7 @@ impl crate::providers::ReleaseProvider for client::MovieBoxClient {
                 .and_then(Value::as_array)
                 .cloned()
                 .unwrap_or_default(),
-            Err(error) if releases.is_empty() => {
+            Err(error) if !releases.iter().any(|r| evidence.usable(r)) => {
                 log::warn!("moviebox resource listing failed: {error}");
                 let page = episode.saturating_sub(1) / 20 + 1;
                 self.fetch_resource_page(id, season, episode, 0, page)
@@ -141,6 +139,7 @@ impl crate::providers::ReleaseProvider for client::MovieBoxClient {
             {
                 continue;
             }
+            evidence.resource(&item);
             if rel.mirrors.is_empty() {
                 // Both playback and resource APIs can return an upgrade clip.
                 // Ask the resource failover API for the original file instead.
@@ -167,9 +166,64 @@ impl crate::providers::ReleaseProvider for client::MovieBoxClient {
                 ) else {
                     continue;
                 };
+                evidence.listing(&payload, season, episode);
                 rel = recovered;
             }
             add_source(&mut releases, &mut seen_urls, rel);
+        }
+
+        // When mobile play-info returns a `/preview/` clip, a 15-minute cap or
+        // a placeholder notice, ask both alternate MovieBox backends: the TV
+        // BFF and the website player. The latter is the one that serves
+        // full-length 1080p/4K when the TV BFF only has lower mirrors.
+        if !releases.iter().any(|release| evidence.usable(release)) {
+            let slug = details
+                .and_then(adapt::moviebox_detail_slug)
+                .or_else(|| adapt::moviebox_subject_slug(id));
+            let (tv_res, h5_res) =
+                tokio::join!(self.get_tv_play_info(id, season, episode), async {
+                    match slug {
+                        Some(slug) => self.get_h5_play(id, season, episode, &slug).await,
+                        None => Err(ScraperError::MissingToken),
+                    }
+                });
+            match tv_res {
+                Ok(payload) => {
+                    evidence.tv_resources(&payload);
+                    for rel in adapt::moviebox_tv_play_info_to_releases(
+                        &payload,
+                        season,
+                        episode,
+                        self.user_agent(),
+                    ) {
+                        add_source(&mut releases, &mut seen_urls, rel);
+                    }
+                }
+                Err(error) => log::warn!("moviebox TV play-info failed: {error}"),
+            }
+            match h5_res {
+                Ok(payload) => {
+                    evidence.streams(&payload);
+                    for rel in adapt::moviebox_h5_play_to_releases(
+                        &payload,
+                        season,
+                        episode,
+                        self.user_agent(),
+                    ) {
+                        add_source(&mut releases, &mut seen_urls, rel);
+                    }
+                }
+                Err(error) => log::warn!("moviebox website player failed: {error}"),
+            }
+        }
+
+        evidence.inspect(&releases).await;
+        let listed = releases.len();
+        releases.retain(|release| evidence.usable(release));
+        if listed > 0 && releases.is_empty() {
+            return Err(ProviderError::Unavailable(
+                "MovieBox only returned previews or shortened streams. Try another source.".into(),
+            ));
         }
 
         if releases.is_empty() {
@@ -180,8 +234,10 @@ impl crate::providers::ReleaseProvider for client::MovieBoxClient {
         }
 
         releases.sort_by(|left, right| {
-            authenticated(right)
-                .cmp(&authenticated(left))
+            evidence
+                .measured(right)
+                .cmp(&evidence.measured(left))
+                .then_with(|| authenticated(right).cmp(&authenticated(left)))
                 .then_with(|| right.resolution_u64().cmp(&left.resolution_u64()))
                 .then_with(|| right.size_bytes.cmp(&left.size_bytes))
         });

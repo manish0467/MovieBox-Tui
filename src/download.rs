@@ -254,7 +254,7 @@ where
             request = request.header(RANGE, "bytes=0-0");
         }
 
-        let response = match request.send().await {
+        let response = match crate::net::send_media_read(request).await {
             Ok(response) => response,
             Err(error) => {
                 last_error = Some(DownloadError::Network(error));
@@ -263,6 +263,9 @@ where
             }
         };
 
+        if response.status() == StatusCode::TOO_MANY_REQUESTS {
+            return Err(DownloadError::Http(response.status()));
+        }
         let current_tag = response_etag(&response);
         if response.status() == StatusCode::RANGE_NOT_SATISFIABLE {
             let remote = response
@@ -719,6 +722,10 @@ async fn download_segment(
                 continue;
             }
         };
+        // Parallel workers must not independently retry a rate-limited host.
+        if response.status() == StatusCode::TOO_MANY_REQUESTS {
+            return Err(DownloadError::Http(response.status()));
+        }
         if response.status() != StatusCode::PARTIAL_CONTENT {
             let error = DownloadError::InvalidRange(format!(
                 "worker expected HTTP 206, received {}",

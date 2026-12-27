@@ -370,24 +370,11 @@ impl MovieBoxService {
         }
         let season = release.season.unwrap_or(0);
         let episode = release.episode.unwrap_or(0);
-        let releases = if moviebox_dash(release) || moviebox_cookie(release) {
-            let payload = self
-                .client
-                .get_play_info(subject_id, season, episode)
-                .await
-                .ok()?;
-            crate::providers::moviebox::adapt::moviebox_play_info_json_to_releases(
-                &payload,
-                season,
-                episode,
-                self.client.user_agent(),
-            )
-        } else {
-            // Includes resource-position and H5 files, not just the detector.
-            self.episode_streams(ProviderKind::MovieBox, subject_id, season, episode)
-                .await
-                .ok()?
-        };
+        // Check the fresh manifest against this episode's catalog runtime too.
+        let releases = self
+            .episode_streams(ProviderKind::MovieBox, subject_id, season, episode)
+            .await
+            .ok()?;
         let fresh = releases
             .iter()
             .find(|candidate| same_moviebox_variant(release, candidate))?;
@@ -396,11 +383,7 @@ impl MovieBoxService {
 
     /// Re-resolves a MovieBox release to a fresh signed URL.
     ///
-    /// MovieBox links carry a `?sign=<token>&t=<expiry>` query, so a link that
-    /// was listed a while ago can already be stale. Refreshing right before
-    /// playback guarantees a working URL. Movies use the subject detector;
-    /// series fall back to the H5 play endpoint. Returns `None` when the
-    /// release cannot be refreshed, so callers keep the listed link.
+    /// This legacy caller needs a validated direct file, never a DASH manifest.
     pub async fn refresh_moviebox_source(
         &self,
         subject_id: &str,
@@ -411,36 +394,13 @@ impl MovieBoxService {
         if subject_id.trim().is_empty() || resource_id.trim().is_empty() {
             return None;
         }
-        let details = self.client.get_details(subject_id).await.ok()?;
-        let detector_releases =
-            crate::providers::moviebox::adapt::moviebox_detector_json_to_releases(
-                &details,
-                season,
-                episode,
-                self.client.user_agent(),
-            );
-        if let Some(release) = detector_releases
-            .iter()
-            .find(|release| release.resource_id.as_deref() == Some(resource_id))
-        {
-            return Self::playback_source_from_release(release);
-        }
-
-        let detail_slug = crate::providers::moviebox::adapt::moviebox_detail_slug(&details)?;
-        let h5_payload = self
-            .client
-            .get_h5_play(subject_id, season, episode, &detail_slug)
+        let releases = self
+            .episode_streams(ProviderKind::MovieBox, subject_id, season, episode)
             .await
             .ok()?;
-        let h5_releases = crate::providers::moviebox::adapt::moviebox_h5_play_to_releases(
-            &h5_payload,
-            season,
-            episode,
-            self.client.user_agent(),
-        );
-        let release = h5_releases
-            .iter()
-            .find(|release| release.resource_id.as_deref() == Some(resource_id))?;
+        let release = releases.iter().find(|release| {
+            !moviebox_dash(release) && release.resource_id.as_deref() == Some(resource_id)
+        })?;
         Self::playback_source_from_release(release)
     }
 
