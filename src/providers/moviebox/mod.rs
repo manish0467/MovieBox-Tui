@@ -174,32 +174,42 @@ impl crate::providers::ReleaseProvider for client::MovieBoxClient {
 
         // When mobile play-info returns a `/preview/` clip, a 15-minute cap or
         // a placeholder notice, ask both alternate MovieBox backends: the TV
-        // BFF and the website player. The latter is the one that serves
-        // full-length 1080p/4K when the TV BFF only has lower mirrors.
+        // BFF (v1 and v2 play-info) and the website player. v1 signs the true
+        // 1080p file on the reachable CDN when v2 repeats a 480p link, and the
+        // website player serves full-length 1080p/4K when its host is not
+        // throttled.
         if !releases.iter().any(|release| evidence.usable(release)) {
             let slug = details
                 .and_then(adapt::moviebox_detail_slug)
                 .or_else(|| adapt::moviebox_subject_slug(id));
-            let (tv_res, h5_res) =
-                tokio::join!(self.get_tv_play_info(id, season, episode), async {
+            let (tv_res, tv_v1_res, h5_res) = tokio::join!(
+                self.get_tv_play_info(id, season, episode),
+                self.get_tv_play_info_v1(id, season, episode),
+                async {
                     match slug {
                         Some(slug) => self.get_h5_play(id, season, episode, &slug).await,
                         None => Err(ScraperError::MissingToken),
                     }
-                });
-            match tv_res {
-                Ok(payload) => {
-                    evidence.tv_resources(&payload);
-                    for rel in adapt::moviebox_tv_play_info_to_releases(
-                        &payload,
-                        season,
-                        episode,
-                        self.user_agent(),
-                    ) {
-                        add_source(&mut releases, &mut seen_urls, rel);
-                    }
                 }
-                Err(error) => log::warn!("moviebox TV play-info failed: {error}"),
+            );
+            for (label, result) in [
+                ("moviebox TV play-info v2", tv_res),
+                ("moviebox TV play-info v1", tv_v1_res),
+            ] {
+                match result {
+                    Ok(payload) => {
+                        evidence.tv_resources(&payload);
+                        for rel in adapt::moviebox_tv_play_info_to_releases(
+                            &payload,
+                            season,
+                            episode,
+                            self.user_agent(),
+                        ) {
+                            add_source(&mut releases, &mut seen_urls, rel);
+                        }
+                    }
+                    Err(error) => log::warn!("{label} failed: {error}"),
+                }
             }
             match h5_res {
                 Ok(payload) => {

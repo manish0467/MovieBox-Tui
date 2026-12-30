@@ -2559,6 +2559,30 @@ mod tests {
     }
 
     #[test]
+    fn tv_play_info_v1_keeps_true_1080p_file_next_to_v2_480p_duplicate() {
+        let v2 = json!({"data": {"resources": [
+            {"url":"https://bcdnt.hakunaymatata.com/a/480.mp4?sign=1","duration":2860,
+             "resolution":"480p","se":3,"ep":3,"resourceId":"480"},
+            {"url":"https://bcdnt.hakunaymatata.com/a/480.mp4?sign=1","duration":2860,
+             "resolution":"1080p","se":3,"ep":3,"resourceId":"1080"}
+        ]}});
+        let v1 = json!({"data": {"streams": [
+            {"url":"https://sbcdn7.hakunaymatata.com/dash/x/index_web.mpd","duration":2859,
+             "resolutions":"1080,720,480","format":"DASH","signCookie":"Edge-Cache-Cookie=x"}
+        ], "resources": [
+            {"url":"https://bcdnt.hakunaymatata.com/a/1080.mp4?sign=2","duration":2860,
+             "resolution":"1080p","se":3,"ep":3,"resourceId":"1080"}
+        ]}});
+        let mut releases = moviebox_tv_play_info_to_releases(&v2, 3, 3, "TestAgent");
+        for rel in moviebox_tv_play_info_to_releases(&v1, 3, 3, "TestAgent") {
+            releases.push(rel);
+        }
+        let qualities: Vec<_> = releases.iter().map(|r| r.quality.as_deref()).collect();
+        assert_eq!(qualities, vec![Some("480p"), Some("1080p")]);
+        assert!(releases[1].mirrors[0].resolver_url.contains("/a/1080.mp4"));
+    }
+
+    #[test]
     fn h5_payload_rejects_upgrade_notice_and_preview_links() {
         let notice = json!({"data":{"streams":[
             {"url":"https://macdn.aoneroom.com/other/2026/10/10/80da.mp4","resolutions":"1080"}

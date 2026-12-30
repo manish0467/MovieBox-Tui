@@ -42,6 +42,10 @@ const H5_PLAYER_HEADERS: &[(&str, &str)] = &[
 const TV_HOST: &str = "https://tv.aoneroom.com";
 const TV_VISITOR_LOGIN_PATH: &str = "/wefeed-tv-bff/user/visitor-login";
 const TV_PLAY_INFO_PATH: &str = "/wefeed-tv-bff/subject/play-info/v2";
+/// The original TV play-info endpoint (`/wefeed-tv-bff/subject/play-info`) signs
+/// the true 1080p file on the reachable CDN when v2 reuses the 480p link for
+/// its 1080p resource row.
+const TV_PLAY_INFO_V1_PATH: &str = "/wefeed-tv-bff/subject/play-info";
 const TV_PACKAGE: &str = "com.community.mbox.tv";
 const TV_VERSION_CODE: u32 = 50040023;
 
@@ -396,12 +400,36 @@ impl MovieBoxClient {
         season: usize,
         episode: usize,
     ) -> Result<Value, ScraperError> {
+        self.tv_play_info(TV_PLAY_INFO_PATH, subject_id, season, episode)
+            .await
+    }
+
+    /// Resolves the full-length 1080p direct MP4s from the TV backend's v1
+    /// play-info endpoint, whose signed URLs point at the real high-resolution
+    /// file even when v2 repeats a lower-resolution link.
+    pub async fn get_tv_play_info_v1(
+        &self,
+        subject_id: &str,
+        season: usize,
+        episode: usize,
+    ) -> Result<Value, ScraperError> {
+        self.tv_play_info(TV_PLAY_INFO_V1_PATH, subject_id, season, episode)
+            .await
+    }
+
+    async fn tv_play_info(
+        &self,
+        path: &str,
+        subject_id: &str,
+        season: usize,
+        episode: usize,
+    ) -> Result<Value, ScraperError> {
         let query = if season == 0 && episode == 0 {
             format!("?subjectId={subject_id}")
         } else {
             format!("?subjectId={subject_id}&se={season}&ep={episode}")
         };
-        let url = format!("{TV_HOST}{TV_PLAY_INFO_PATH}{query}");
+        let url = format!("{TV_HOST}{path}{query}");
         let token = self.tv_visitor_token().await?;
         match self.send_tv_signed("GET", &url, None, Some(&token)).await {
             Err(ScraperError::ApiStatus(401 | 403)) => {
