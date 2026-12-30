@@ -1,6 +1,7 @@
 use crate::providers::moviebox::crypto::{
-    DEFAULT_VIEWER_ADDRESS, build_signed_headers_with_viewer,
+    DEFAULT_VIEWER_ADDRESS, build_signed_headers_for_profile, build_signed_headers_with_viewer,
 };
+use crate::providers::moviebox::link_profile::{LinkProfile, ProfileState};
 use crate::providers::moviebox::session::{
     MovieBoxSession, clear_persisted_session, load_persisted_session, save_session,
 };
@@ -20,7 +21,6 @@ const HOST_POOL: &[&str] = &[
 ];
 
 const RETRY_STATUS_CODES: &[u16] = &[406, 407, 429, 500, 502, 503, 504];
-const VIEWER_ADDRESS_ATTEMPTS: &[Option<&str>] = &[Some(DEFAULT_VIEWER_ADDRESS), None];
 
 /// The H5 web frontend exposes the series play endpoint without the signed
 /// mobile API handshake. It is the fallback for series, whose subject details
@@ -31,9 +31,13 @@ const H5_MOVIES_PATH: &str = "/movies/";
 const H5_PLAY_PATH: &str = "/wefeed-h5-bff/web/subject/play";
 const H5_BROWSER_VERSION: &str = "159";
 const H5_BROWSER_UA: &str = "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Mobile Safari/537.36";
+const H5_PUBLISHED_HEADERS_URL: &str = "https://raw.githubusercontent.com/hxreborn/morphe-patches/moviebox-headers/moviebox-headers.json";
+const H5_HEADERS_TTL: std::time::Duration = std::time::Duration::from_secs(10 * 60);
 const H5_PLAYER_HEADERS: &[(&str, &str)] = &[
     ("x-fetc-url", "h5sec\u{a0}"),
     ("x-fetch-thief", "everyday\u{a0}"),
+    ("x-fetch-thief1", "everyday1\u{a0}"),
+    ("x-play-query", "seep=all"),
 ];
 
 /// The TV backend issues full-length direct MP4s even when the mobile backend
@@ -70,11 +74,12 @@ pub struct MovieBoxClient {
     init_lock: Arc<tokio::sync::Mutex<()>>,
     tv_token: Arc<RwLock<Option<String>>>,
     tv_init_lock: Arc<tokio::sync::Mutex<()>>,
+    profiles: Arc<RwLock<ProfileState>>,
+    identity: Arc<RwLock<(String, String)>>,
+    site_headers: Arc<RwLock<Option<(std::time::Instant, Vec<(String, String)>)>>>,
     active_base_idx: Arc<AtomicUsize>,
     user_agent: String,
-    client_info: String,
     tv_client_info: String,
-    spoofed_ip: String,
 }
 
 impl Default for MovieBoxClient {
@@ -104,6 +109,58 @@ fn tv_client_info() -> String {
         hex(4),
         hex(12)
     )
+}
+
+fn default_site_headers() -> Vec<(String, String)> {
+    H5_PLAYER_HEADERS
+        .iter()
+        .map(|(name, value)| ((*name).to_string(), (*value).to_string()))
+        .collect()
+}
+
+/// Parses `x-*` headers from the published website-header config, ignoring
+/// anything outside the strict name/value shape.
+fn parse_site_headers(map: &serde_json::Map<String, Value>) -> Vec<(String, String)> {
+    let mut headers = Vec::new();
+    for (name, value) in map {
+        let Some(value) = value.as_str() else {
+            continue;
+        };
+        let valid_name = name.len() <= 41
+            && name.starts_with("x-")
+            && name[2..]
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
+        let valid_value = value.chars().count() <= 200
+            && value
+                .chars()
+                .all(|c| (c >= '\x20' && c <= '\x7e') || c == '\u{a0}');
+        if valid_name && valid_value {
+            headers.push((name.clone(), value.to_string()));
+        }
+        if headers.len() >= 10 {
+            break;
+        }
+    }
+    if headers.is_empty() {
+        default_site_headers()
+    } else {
+        headers
+    }
+}
+
+fn site_play_query(headers: &[(String, String)]) -> String {
+    headers
+        .iter()
+        .find(|(name, _)| name == "x-play-query")
+        .and_then(|(_, value)| {
+            (value.len() <= 200
+                && value
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"_.%=&-".contains(&b)))
+            .then(|| format!("&{value}"))
+        })
+        .unwrap_or_default()
 }
 
 fn h5_answer_refused(json: &Value) -> bool {
@@ -153,7 +210,6 @@ impl MovieBoxClient {
 
         let (user_agent, client_info) =
             crate::providers::moviebox::crypto::generate_client_info_and_ua();
-        let spoofed_ip = crate::providers::moviebox::crypto::random_spoofed_ip();
         let tv_client_info = tv_client_info();
 
         Self {
@@ -162,11 +218,12 @@ impl MovieBoxClient {
             init_lock: Arc::new(tokio::sync::Mutex::new(())),
             tv_token: Arc::new(RwLock::new(None)),
             tv_init_lock: Arc::new(tokio::sync::Mutex::new(())),
+            profiles: Arc::new(RwLock::new(ProfileState::default())),
+            identity: Arc::new(RwLock::new((user_agent.clone(), client_info.clone()))),
+            site_headers: Arc::new(RwLock::new(None)),
             active_base_idx: Arc::new(AtomicUsize::new(0)),
             user_agent,
-            client_info,
             tv_client_info,
-            spoofed_ip,
         }
     }
 
@@ -229,7 +286,7 @@ impl MovieBoxClient {
         let path = "/wefeed-mobile-bff/user-api/visitor-login";
         let body_str = "{}";
         let val = self
-            .request_hosts("POST", path, Some(body_str), None)
+            .request_profiles("POST", path, Some(body_str), None)
             .await?;
 
         let token = val
@@ -320,17 +377,22 @@ impl MovieBoxClient {
         detail_slug: &str,
     ) -> Result<Value, ScraperError> {
         let referer = h5_page(detail_slug);
-        let player_url = format!(
-            "{H5_HOST}{H5_PLAY_PATH}?subjectId={subject_id}&se={season}&ep={episode}\
-             &detailPath={detail_slug}&streamSignType=1"
+        let site_headers = self.site_headers().await;
+        let play_query = site_play_query(&site_headers);
+        let base_url = format!(
+            "{H5_HOST}{H5_PLAY_PATH}?subjectId={subject_id}&se={season}&ep={episode}{play_query}"
         );
-        let required_url =
-            format!("{H5_HOST}{H5_PLAY_PATH}?subjectId={subject_id}&se={season}&ep={episode}");
+        let player_url = format!("{base_url}&detailPath={detail_slug}&streamSignType=1");
 
-        let mut data = match self.get_h5_response(&player_url, &referer, true).await {
+        let mut data = match self
+            .get_h5_response(&player_url, &referer, true, &site_headers)
+            .await
+        {
             Ok(json) if !h5_answer_refused(&json) => json,
             Ok(_) | Err(ScraperError::ApiStatus(401 | 403)) => {
-                let fallback = self.get_h5_response(&required_url, &referer, false).await?;
+                let fallback = self
+                    .get_h5_response(&base_url, &referer, false, &site_headers)
+                    .await?;
                 if h5_answer_refused(&fallback) {
                     return Err(ScraperError::ApiStatus(403));
                 }
@@ -346,11 +408,47 @@ impl MovieBoxClient {
         Ok(data)
     }
 
+    /// Current website-player headers. The published set is refreshed at most
+    /// once every 10 minutes; the built-in defaults match the 30/12/2026 site.
+    async fn site_headers(&self) -> Vec<(String, String)> {
+        {
+            let cache = self.site_headers.read().unwrap_or_else(|e| e.into_inner());
+            if let Some((fetched_at, headers)) = cache.as_ref()
+                && fetched_at.elapsed() < H5_HEADERS_TTL
+            {
+                return headers.clone();
+            }
+        }
+        let fetched = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            self.client
+                .get(H5_PUBLISHED_HEADERS_URL)
+                .header(reqwest::header::ACCEPT, "*/*")
+                .send(),
+        )
+        .await
+        .ok()
+        .and_then(Result::ok);
+        let headers = match fetched {
+            Some(response) if response.status().is_success() => {
+                match response.json::<Value>().await {
+                    Ok(Value::Object(map)) => parse_site_headers(&map),
+                    _ => default_site_headers(),
+                }
+            }
+            _ => default_site_headers(),
+        };
+        *self.site_headers.write().unwrap_or_else(|e| e.into_inner()) =
+            Some((std::time::Instant::now(), headers.clone()));
+        headers
+    }
+
     async fn get_h5_response(
         &self,
         url: &str,
         referer: &str,
         player_headers: bool,
+        site_headers: &[(String, String)],
     ) -> Result<Value, ScraperError> {
         let mut request = self
             .client
@@ -366,8 +464,8 @@ impl MovieBoxClient {
             .header(reqwest::header::REFERER, referer)
             .header(reqwest::header::ACCEPT, "application/json")
             .header("X-Client-Info", r#"{"timezone":"UTC"}"#);
-        for (name, value) in H5_PLAYER_HEADERS {
-            request = request.header(*name, *value);
+        for (name, value) in site_headers {
+            request = request.header(name.as_str(), value.as_str());
         }
         if player_headers {
             request = request
@@ -480,7 +578,13 @@ impl MovieBoxClient {
         body: Option<&str>,
         auth_token: Option<&str>,
     ) -> Result<Value, ScraperError> {
-        for viewer_address in VIEWER_ADDRESS_ATTEMPTS {
+        let mut attempts: Vec<Option<String>> = vec![Some(DEFAULT_VIEWER_ADDRESS.to_string())];
+        attempts.extend(
+            LinkProfile::ALL
+                .into_iter()
+                .map(|profile| profile.viewer_address()),
+        );
+        for (index, viewer_address) in attempts.iter().enumerate() {
             let headers = build_signed_headers_with_viewer(
                 method,
                 url,
@@ -488,8 +592,8 @@ impl MovieBoxClient {
                 auth_token,
                 &self.user_agent,
                 &self.tv_client_info,
-                &self.spoofed_ip,
-                *viewer_address,
+                "unknown",
+                viewer_address.as_deref(),
             );
             let mut builder = match method {
                 "POST" => self.client.post(url),
@@ -500,7 +604,11 @@ impl MovieBoxClient {
                 builder = builder.body(body.to_string());
             }
             let response = builder.send().await?;
-            if response.status() == reqwest::StatusCode::FORBIDDEN && viewer_address.is_some() {
+            if matches!(
+                response.status(),
+                reqwest::StatusCode::FORBIDDEN | reqwest::StatusCode::NOT_ACCEPTABLE
+            ) && index + 1 < attempts.len()
+            {
                 continue;
             }
             return self.parse_response(response).await;
@@ -515,90 +623,135 @@ impl MovieBoxClient {
         body: Option<&str>,
     ) -> Result<Value, ScraperError> {
         let token = self.ensure_session().await?;
-
-        let mut last_error = ScraperError::ApiStatus(403);
-        for viewer_address in VIEWER_ADDRESS_ATTEMPTS {
-            match self
-                .request_hosts_with_viewer(
-                    method,
-                    path_and_query,
-                    body,
-                    Some(&token),
-                    *viewer_address,
-                )
-                .await
-            {
-                Err(error @ ScraperError::ApiStatus(403)) => last_error = error,
-                result => {
-                    return self
-                        .retry_stale_session(method, path_and_query, body, &token, result)
-                        .await;
-                }
-            }
-        }
-        self.retry_stale_session(method, path_and_query, body, &token, Err(last_error))
-            .await
-    }
-
-    async fn retry_stale_session(
-        &self,
-        method: &str,
-        path_and_query: &str,
-        body: Option<&str>,
-        token: &str,
-        result: Result<Value, ScraperError>,
-    ) -> Result<Value, ScraperError> {
+        let result = self
+            .request_profiles(method, path_and_query, body, Some(&token))
+            .await;
         match result {
-            Err(ScraperError::ApiStatus(401 | 403)) => {
-                self.invalidate_if_matches(token);
-                let fresh_token = self.ensure_session().await?;
-                let mut last_error = ScraperError::ApiStatus(403);
-                for viewer_address in VIEWER_ADDRESS_ATTEMPTS {
-                    match self
-                        .request_hosts_with_viewer(
-                            method,
-                            path_and_query,
-                            body,
-                            Some(&fresh_token),
-                            *viewer_address,
-                        )
-                        .await
-                    {
-                        Err(error @ ScraperError::ApiStatus(403)) => last_error = error,
-                        result => return result,
-                    }
-                }
-                Err(last_error)
+            Err(ScraperError::ApiStatus(401 | 403 | 406)) => {
+                // A blocked guest (406 "find no content") or a refused session:
+                // log in again with a fresh device identity and retry.
+                self.invalidate_if_matches(&token);
+                *self.identity.write().unwrap_or_else(|e| e.into_inner()) =
+                    crate::providers::moviebox::crypto::generate_client_info_and_ua();
+                let fresh = self.ensure_session().await?;
+                self.request_profiles(method, path_and_query, body, Some(&fresh))
+                    .await
             }
             result => result,
         }
     }
 
-    async fn request_hosts(
+    /// Tries the preferred link profile first, then other profiles as needed.
+    /// The profile that answered becomes preferred; refused profiles cool down.
+    async fn request_profiles(
         &self,
         method: &str,
         path_and_query: &str,
         body: Option<&str>,
-        auth_token: Option<&str>,
+        token: Option<&str>,
     ) -> Result<Value, ScraperError> {
-        self.request_hosts_with_viewer(
-            method,
-            path_and_query,
-            body,
-            auth_token,
-            Some(DEFAULT_VIEWER_ADDRESS),
+        let order = self
+            .profiles
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .attempt_order();
+        let mut last_error = ScraperError::ApiStatus(403);
+        for profile in order {
+            match self
+                .request_hosts_with_profile(method, path_and_query, body, token, profile)
+                .await
+            {
+                Err(error @ ScraperError::ApiStatus(403 | 406)) => {
+                    self.profiles
+                        .write()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .record_refusal(profile);
+                    last_error = error;
+                }
+                Ok(value) => {
+                    self.profiles
+                        .write()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .record_links(profile);
+                    return Ok(value);
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        Err(last_error)
+    }
+
+    /// Resolves play-info with a specific link profile, for probing full-length
+    /// streams when the preferred profile still answers with a preview.
+    pub(super) async fn get_play_info_with_profile(
+        &self,
+        subject_id: &str,
+        season: usize,
+        episode: usize,
+        profile: LinkProfile,
+    ) -> Result<Value, ScraperError> {
+        let query = if season == 0 && episode == 0 {
+            format!("?subjectId={subject_id}")
+        } else {
+            format!("?subjectId={subject_id}&se={season}&ep={episode}")
+        };
+        let token = self.ensure_session().await?;
+        self.request_hosts_with_profile(
+            "GET",
+            &format!("/wefeed-mobile-bff/subject-api/play-info/v2{query}"),
+            None,
+            Some(&token),
+            profile,
         )
         .await
     }
 
-    async fn request_hosts_with_viewer(
+    pub(super) fn link_profile_order(&self) -> Vec<LinkProfile> {
+        self.profiles
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .attempt_order()
+    }
+
+    pub(super) fn record_link_profile(&self, profile: LinkProfile) {
+        self.profiles
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .record_links(profile);
+    }
+
+    /// Viewer address of the profile that currently answers, for media
+    /// requests to CloudFront-fronted MovieBox CDNs.
+    pub(super) fn preferred_viewer_address(&self) -> Option<String> {
+        self.profiles
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .attempt_order()
+            .first()
+            .and_then(|profile| profile.viewer_address())
+    }
+
+    pub(super) fn record_link_refusal(&self, profile: LinkProfile) {
+        self.profiles
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .record_refusal(profile);
+    }
+
+    async fn request_hosts_with_profile(
         &self,
         method: &str,
         path_and_query: &str,
         body: Option<&str>,
         auth_token: Option<&str>,
-        viewer_address: Option<&str>,
+        profile: LinkProfile,
     ) -> Result<Value, ScraperError> {
+        let (user_agent, client_info) = self
+            .identity
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let viewer_address = profile.viewer_address();
         let start_idx = self.active_base_idx.load(Ordering::Relaxed);
         let mut backoff_ms: u64 = 50;
 
@@ -611,15 +764,14 @@ impl MovieBoxClient {
             let base = HOST_POOL[idx];
             let url = format!("{}{}", base, path_and_query);
 
-            let headers = build_signed_headers_with_viewer(
+            let headers = build_signed_headers_for_profile(
                 method,
                 &url,
                 body,
                 auth_token,
-                &self.user_agent,
-                &self.client_info,
-                &self.spoofed_ip,
-                viewer_address,
+                &user_agent,
+                &client_info,
+                viewer_address.as_deref(),
             );
 
             let mut builder = match method {
@@ -635,7 +787,7 @@ impl MovieBoxClient {
             match builder.send().await {
                 Ok(resp) => {
                     let status = resp.status().as_u16();
-                    if matches!(status, 401 | 403) {
+                    if matches!(status, 401 | 403 | 406) {
                         return Err(ScraperError::ApiStatus(status));
                     }
                     if resp.status().is_success() {
@@ -790,10 +942,52 @@ mod tests {
     }
 
     #[test]
-    fn test_viewer_attempts_start_fixed_then_stock() {
-        assert_eq!(VIEWER_ADDRESS_ATTEMPTS.len(), 2);
-        assert_eq!(VIEWER_ADDRESS_ATTEMPTS[0], Some(DEFAULT_VIEWER_ADDRESS));
-        assert_eq!(VIEWER_ADDRESS_ATTEMPTS[1], None);
+    fn test_profile_headers_withhold_carrier_and_address() {
+        let (ua, info) = crate::providers::moviebox::crypto::generate_client_info_and_ua();
+        let headers = build_signed_headers_for_profile(
+            "GET",
+            "https://api6.aoneroom.com/wefeed-mobile-bff/subject-api/play-info/v2?subjectId=1",
+            None,
+            Some("token"),
+            &ua,
+            &info,
+            Some("145.112.0.42:443"),
+        );
+        assert_eq!(
+            headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()),
+            Some("unknown")
+        );
+        assert_eq!(
+            headers
+                .get("cloudfront-viewer-address")
+                .and_then(|v| v.to_str().ok()),
+            Some("145.112.0.42:443")
+        );
+        let sent: serde_json::Value = serde_json::from_str(
+            headers
+                .get("x-client-info")
+                .and_then(|v| v.to_str().ok())
+                .expect("client info"),
+        )
+        .expect("valid client info");
+        assert_eq!(sent["sp_code"], "");
+        assert!(sent["X-Client-Build"].is_string());
+    }
+
+    #[test]
+    fn parses_published_site_headers_and_play_query() {
+        let mut map = serde_json::Map::new();
+        map.insert(
+            "x-fetch-thief1".into(),
+            Value::String("everyday1\u{a0}".into()),
+        );
+        map.insert("x-play-query".into(), Value::String("seep=all".into()));
+        map.insert("User-Agent".into(), Value::String("ignored".into()));
+        let headers = parse_site_headers(&map);
+        assert_eq!(headers.len(), 2);
+        assert_eq!(site_play_query(&headers), "&seep=all");
+        assert_eq!(site_play_query(&default_site_headers()), "&seep=all");
+        assert!(parse_site_headers(&serde_json::Map::new()).len() >= 3);
     }
 
     #[test]
