@@ -255,6 +255,48 @@ pub fn build_signed_headers_with_viewer(
     headers
 }
 
+/// Builds the signed headers for one MovieBox link profile: the forwarded
+/// address is withheld (`unknown`) and the carrier code is cleared from
+/// `x-client-info`, while the viewer address selects the country whose signed
+/// links are served to this connection. Neither header enters the signature.
+pub fn build_signed_headers_for_profile(
+    method: &str,
+    url: &str,
+    body: Option<&str>,
+    auth_token: Option<&str>,
+    user_agent: &str,
+    client_info: &str,
+    viewer_address: Option<&str>,
+) -> reqwest::header::HeaderMap {
+    let mut headers = build_signed_headers_with_viewer(
+        method,
+        url,
+        body,
+        auth_token,
+        user_agent,
+        client_info,
+        "unknown",
+        viewer_address,
+    );
+    if let Some(info) = headers
+        .get(reqwest::header::HeaderName::from_static("x-client-info"))
+        .and_then(|value| value.to_str().ok())
+        && let Ok(mut json) = serde_json::from_str::<serde_json::Value>(info)
+        && let Some(object) = json.as_object_mut()
+    {
+        object.insert("sp_code".into(), serde_json::Value::String(String::new()));
+        if let Ok(rewritten) = serde_json::to_string(&json)
+            && let Ok(value) = rewritten.parse()
+        {
+            headers.insert(
+                reqwest::header::HeaderName::from_static("x-client-info"),
+                value,
+            );
+        }
+    }
+    headers
+}
+
 pub(crate) fn generate_client_info_and_ua() -> (String, String) {
     use rand::RngExt;
     let mut rng = rand::rng();
@@ -323,20 +365,6 @@ fn random_uuid() -> String {
         random_hex(4),
         random_hex(12)
     )
-}
-
-pub(crate) fn random_spoofed_ip() -> String {
-    use rand::RngExt;
-    let mut rng = rand::rng();
-
-    let prefixes: &[&str] = &[
-        "103.241", "49.36", "117.195", "106.198", "122.162", "157.32", "182.70", "103.58", "27.60",
-        "59.90",
-    ];
-    let prefix = prefixes[rng.random_range(0..prefixes.len())];
-    let c: u8 = rng.random_range(1..254);
-    let d: u8 = rng.random_range(1..254);
-    format!("{}.{}.{}", prefix, c, d)
 }
 
 #[cfg(test)]

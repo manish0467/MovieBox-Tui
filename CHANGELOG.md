@@ -18,6 +18,8 @@
 - Send `CloudFront-Viewer-Address: 0.0.0.0:443` on signed MovieBox requests and retry with stock headers on 403.
 - Probe MovieBox CDN hosts with a one-byte ranged read and drop throttled (HTTP 429/403) mirrors so working TV BFF links are selected instead of dead H5 links.
 - Fall back to the TV BFF v1 `play-info` endpoint when the website CDN is throttled; it signs the true 1080p file on the reachable host where v2 repeats a 480p link.
+- Rotate MovieBox link profiles (withheld address and NL/DE/ES CloudFront viewer addresses, cleared carrier code) with cooldowns and guest-session recovery so ISP-blocked connections such as Jio get full-length streams instead of 15-minute previews.
+- Verify DASH representation heights in probed manifests so advertised `resolutions` strings cannot mask higher-quality direct sources.
 
 ## [0.1.31] - 2026-10-26
 

@@ -1,6 +1,7 @@
 pub mod adapt;
 pub mod client;
 pub mod crypto;
+mod link_profile;
 pub mod session;
 mod stream_validation;
 pub mod title;
@@ -64,7 +65,7 @@ impl crate::providers::ReleaseProvider for client::MovieBoxClient {
         episode: usize,
     ) -> Result<Vec<crate::providers::models::Release>, ProviderError> {
         let resource_path = episode_resource_path(id, season, episode);
-        let (details_res, play_info_res, resources_res) = tokio::join!(
+        let (details_res, mut play_info_res, resources_res) = tokio::join!(
             self.get_details(id),
             self.get_play_info(id, season, episode),
             self.get(&resource_path)
@@ -75,6 +76,42 @@ impl crate::providers::ReleaseProvider for client::MovieBoxClient {
         let mut seen_urls = std::collections::HashMap::new();
         let mut placeholders = 0usize;
         let mut play_info_error = None;
+
+        if let Ok(resources) = &resources_res {
+            evidence.listing(resources, season, episode);
+        }
+        let details = details_res.as_ref().ok();
+        if let Some(details) = details {
+            evidence.details(details, season, episode);
+        }
+
+        // Jio and other ISPs can be handed a 15-minute preview even when the
+        // catalog lists the full runtime. Try other link profiles for play-info
+        // before giving up on the mobile API.
+        if play_info_res
+            .as_ref()
+            .is_ok_and(|json| play_info_is_preview(json, evidence.expected_duration()))
+        {
+            for profile in self.link_profile_order().into_iter().skip(1) {
+                match self
+                    .get_play_info_with_profile(id, season, episode, profile)
+                    .await
+                {
+                    Ok(candidate)
+                        if !play_info_is_preview(&candidate, evidence.expected_duration()) =>
+                    {
+                        self.record_link_profile(profile);
+                        play_info_res = Ok(candidate);
+                        break;
+                    }
+                    Ok(_) => self.record_link_refusal(profile),
+                    Err(error) => {
+                        log::debug!("moviebox play-info profile {profile:?} failed: {error}");
+                        self.record_link_refusal(profile);
+                    }
+                }
+            }
+        }
 
         match play_info_res {
             Ok(json) => {
@@ -95,13 +132,8 @@ impl crate::providers::ReleaseProvider for client::MovieBoxClient {
             }
         }
 
-        if let Ok(resources) = &resources_res {
-            evidence.listing(resources, season, episode);
-        }
-        let details = details_res.as_ref().ok();
         let files = details
             .map(|details| {
-                evidence.details(details, season, episode);
                 adapt::moviebox_detector_json_to_releases(
                     details,
                     season,
@@ -178,7 +210,17 @@ impl crate::providers::ReleaseProvider for client::MovieBoxClient {
         // 1080p file on the reachable CDN when v2 repeats a 480p link, and the
         // website player serves full-length 1080p/4K when its host is not
         // throttled.
-        if !releases.iter().any(|release| evidence.usable(release)) {
+        // Probe the mobile candidates first so fake heights claimed by a
+        // DASH `resolutions` string do not mask higher-quality backends.
+        evidence.inspect(&releases).await;
+        let best_mobile_height = releases
+            .iter()
+            .filter(|release| evidence.usable(release) && evidence.supports_quality(release))
+            .map(|release| release.resolution_u64())
+            .max()
+            .unwrap_or_default();
+        let needs_better_source = best_mobile_height < evidence.advertised_height();
+        if best_mobile_height == 0 || needs_better_source {
             let slug = details
                 .and_then(adapt::moviebox_detail_slug)
                 .or_else(|| adapt::moviebox_subject_slug(id));
@@ -229,7 +271,7 @@ impl crate::providers::ReleaseProvider for client::MovieBoxClient {
 
         evidence.inspect(&releases).await;
         let listed = releases.len();
-        releases.retain(|release| evidence.usable(release));
+        releases.retain(|release| evidence.usable(release) && evidence.supports_quality(release));
         if listed > 0 && releases.is_empty() {
             return Err(ProviderError::Unavailable(
                 "MovieBox only returned previews or shortened streams. Try another source.".into(),
@@ -248,8 +290,8 @@ impl crate::providers::ReleaseProvider for client::MovieBoxClient {
                 .reachable(right)
                 .cmp(&evidence.reachable(left))
                 .then_with(|| evidence.measured(right).cmp(&evidence.measured(left)))
-                .then_with(|| authenticated(right).cmp(&authenticated(left)))
                 .then_with(|| right.resolution_u64().cmp(&left.resolution_u64()))
+                .then_with(|| authenticated(right).cmp(&authenticated(left)))
                 .then_with(|| right.size_bytes.cmp(&left.size_bytes))
         });
 
@@ -308,6 +350,30 @@ fn add_source(
 
 pub const PLACEHOLDER_ONLY_MESSAGE: &str =
     "MovieBox is serving a placeholder clip instead of this title";
+
+/// True when play-info serves only a `/preview/` manifest or a clip well
+/// shorter than the catalog runtime (e.g. 900s of a 2860s episode).
+fn play_info_is_preview(payload: &Value, expected_seconds: u64) -> bool {
+    let data = payload.get("data").unwrap_or(payload);
+    let Some(streams) = data["streams"].as_array() else {
+        return false;
+    };
+    let mut longest = 0u64;
+    for stream in streams {
+        if adapt::is_preview_url(stream["url"].as_str().unwrap_or("")) {
+            return true;
+        }
+        longest = longest.max(
+            stream["duration"]
+                .as_u64()
+                .or_else(|| stream["duration"].as_str().and_then(|s| s.parse().ok()))
+                .unwrap_or(0),
+        );
+    }
+    expected_seconds > 0
+        && longest > 0
+        && u128::from(longest) * 4 < u128::from(expected_seconds) * 3
+}
 
 fn placeholder_stream_count(payload: &Value) -> usize {
     payload
@@ -684,5 +750,20 @@ mod tests {
             path,
             "/wefeed-mobile-bff/subject-api/resource?subjectId=67890&se=1&ep=10&page=2&perPage=20&resolution=1080"
         );
+    }
+
+    #[test]
+    fn test_play_info_preview_detection() {
+        let preview = json!({"data":{"streams":[{"url":"https://cdn.test/preview/x/index.mpd","duration":900}]}});
+        assert!(play_info_is_preview(&preview, 2860));
+        assert!(play_info_is_preview(&preview, 0));
+        let short =
+            json!({"data":{"streams":[{"url":"https://cdn.test/x/index.mpd","duration":900}]}});
+        assert!(play_info_is_preview(&short, 2860));
+        assert!(!play_info_is_preview(&short, 0));
+        assert!(!play_info_is_preview(
+            &json!({"data":{"streams":[{"url":"https://cdn.test/x/index.mpd","duration":2860}]}}),
+            2860
+        ));
     }
 }

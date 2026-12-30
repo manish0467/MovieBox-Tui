@@ -23,11 +23,13 @@ fn preview(link: &str) -> bool {
 #[derive(Default)]
 pub(super) struct Evidence {
     expected: u64,
+    expected_height: u64,
     durations: HashMap<String, u64>,
     previews: HashSet<String>,
     blocked_hosts: HashSet<String>,
     blocked: HashSet<String>,
     reachable: HashSet<String>,
+    manifest_heights: HashMap<String, Vec<u64>>,
 }
 
 impl Evidence {
@@ -75,8 +77,17 @@ impl Evidence {
     }
 
     pub(super) fn resource(&mut self, row: &Value) {
-        // Even a placeholder can carry the episode's catalog runtime.
+        // Even a placeholder can carry the episode's catalog runtime and height.
         self.expected = self.expected.max(seconds(row).unwrap_or_default());
+        self.expected_height = self.expected_height.max(
+            number(&row["resolution"])
+                .or_else(|| {
+                    row["resolution"].as_str().and_then(|text| {
+                        text.trim().trim_end_matches(['p', 'P']).parse::<u64>().ok()
+                    })
+                })
+                .unwrap_or_default(),
+        );
         if let Some(url) = row
             .get("resourceLink")
             .or_else(|| row.get("url"))
@@ -106,6 +117,15 @@ impl Evidence {
         }
     }
 
+    pub(super) fn expected_duration(&self) -> u64 {
+        self.expected
+    }
+
+    /// Highest resolution advertised by the catalog resource listing.
+    pub(super) fn advertised_height(&self) -> u64 {
+        self.expected_height
+    }
+
     pub(super) fn usable(&self, release: &Release) -> bool {
         let Some(url) = release.direct_url() else {
             return false;
@@ -121,6 +141,19 @@ impl Evidence {
                 .durations
                 .get(url)
                 .is_none_or(|&n| u128::from(n) * 4 >= u128::from(self.expected) * 3)
+    }
+
+    /// A DASH release is only trustworthy at a height actually present in its
+    /// probed manifest. Unprobed releases are kept.
+    pub(super) fn supports_quality(&self, release: &Release) -> bool {
+        let Some(url) = release.direct_url() else {
+            return false;
+        };
+        let Some(heights) = self.manifest_heights.get(url) else {
+            return true;
+        };
+        let height = release.resolution_u64();
+        heights.is_empty() || height == 0 || heights.contains(&height)
     }
 
     pub(super) fn reachable(&self, release: &Release) -> bool {
@@ -151,13 +184,21 @@ impl Evidence {
             .iter()
             .filter(|r| self.usable(r))
             .filter_map(|r| r.mirrors.first())
-            .filter(|m| allowed_manifest(&m.resolver_url) && seen.insert(&m.resolver_url))
+            .filter(|m| {
+                allowed_manifest(&m.resolver_url)
+                    && !self.manifest_heights.contains_key(&m.resolver_url)
+                    && seen.insert(&m.resolver_url)
+            })
             .take(4)
             .collect();
         let checks = manifests
             .into_iter()
             .map(|m| async move { (m, read_manifest(client, m).await) });
-        for (mirror, duration) in futures::future::join_all(checks).await {
+        for (mirror, (duration, heights)) in futures::future::join_all(checks).await {
+            if !heights.is_empty() {
+                self.manifest_heights
+                    .insert(mirror.resolver_url.clone(), heights);
+            }
             if let Some(n) = duration {
                 self.durations.insert(mirror.resolver_url.clone(), n);
                 self.expected = self.expected.max(n);
@@ -174,10 +215,12 @@ impl Evidence {
             .filter_map(|r| r.mirrors.first())
             .filter(|m| allowed_media(&m.resolver_url))
             .filter(|m| {
-                Url::parse(&m.resolver_url)
-                    .ok()
-                    .and_then(|url| url.host_str().map(str::to_owned))
-                    .is_some_and(|host| hosts.insert(host))
+                !self.reachable.contains(&m.resolver_url)
+                    && !self.blocked.contains(&m.resolver_url)
+                    && Url::parse(&m.resolver_url)
+                        .ok()
+                        .and_then(|url| url.host_str().map(str::to_owned))
+                        .is_some_and(|host| hosts.insert(host))
             })
             .take(4)
             .collect();
@@ -237,23 +280,54 @@ fn allowed_media(url: &str) -> bool {
     })
 }
 
-async fn read_manifest(client: &reqwest::Client, mirror: &SourceMirror) -> Option<u64> {
+async fn read_manifest(client: &reqwest::Client, mirror: &SourceMirror) -> (Option<u64>, Vec<u64>) {
     let mut request = client.get(&mirror.resolver_url);
     for (name, value) in &mirror.headers {
         request = request.header(name.as_str(), value);
     }
-    let mut response = request.send().await.ok()?;
+    let Ok(mut response) = request.send().await else {
+        return (None, Vec::new());
+    };
     if !response.status().is_success() {
-        return None;
+        return (None, Vec::new());
     }
     let mut bytes = Vec::new();
-    while let Some(chunk) = response.chunk().await.ok()? {
+    while let Some(chunk) = response.chunk().await.ok().flatten() {
         if bytes.len() + chunk.len() > 1024 * 1024 {
-            return None;
+            return (None, Vec::new());
         }
         bytes.extend_from_slice(&chunk);
     }
-    presentation_seconds(std::str::from_utf8(&bytes).ok()?)
+    let Ok(xml) = std::str::from_utf8(&bytes) else {
+        return (None, Vec::new());
+    };
+    (presentation_seconds(xml), representation_heights(xml))
+}
+
+fn representation_heights(xml: &str) -> Vec<u64> {
+    let Ok(doc) = roxmltree::Document::parse_with_options(
+        xml,
+        roxmltree::ParsingOptions {
+            nodes_limit: 25000,
+            ..Default::default()
+        },
+    ) else {
+        return Vec::new();
+    };
+    let mut heights = Vec::new();
+    for node in doc
+        .descendants()
+        .filter(|n| n.has_tag_name("Representation"))
+    {
+        if let Some(height) = node
+            .attribute("height")
+            .and_then(|value| value.parse::<u64>().ok())
+            && !heights.contains(&height)
+        {
+            heights.push(height);
+        }
+    }
+    heights
 }
 
 // Static DASH uses ISO 8601 durations. Unsupported or missing values are unknown.
@@ -396,6 +470,15 @@ mod tests {
         ] {
             assert!(!allowed_manifest(link));
         }
+    }
+
+    #[test]
+    fn reads_actual_dash_representation_heights() {
+        let xml = r#"<MPD><Period><AdaptationSet><Representation height="480"/>
+        <Representation height="480"/><Representation height="720"/>
+        </AdaptationSet></Period></MPD>"#;
+        assert_eq!(representation_heights(xml), vec![480, 720]);
+        assert!(representation_heights("<MPD/>").is_empty());
     }
 
     #[test]
