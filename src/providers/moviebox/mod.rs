@@ -235,8 +235,9 @@ impl crate::providers::ReleaseProvider for client::MovieBoxClient {
 
         releases.sort_by(|left, right| {
             evidence
-                .measured(right)
-                .cmp(&evidence.measured(left))
+                .reachable(right)
+                .cmp(&evidence.reachable(left))
+                .then_with(|| evidence.measured(right).cmp(&evidence.measured(left)))
                 .then_with(|| authenticated(right).cmp(&authenticated(left)))
                 .then_with(|| right.resolution_u64().cmp(&left.resolution_u64()))
                 .then_with(|| right.size_bytes.cmp(&left.size_bytes))

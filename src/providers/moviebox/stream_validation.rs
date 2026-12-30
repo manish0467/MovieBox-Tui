@@ -25,6 +25,9 @@ pub(super) struct Evidence {
     expected: u64,
     durations: HashMap<String, u64>,
     previews: HashSet<String>,
+    blocked_hosts: HashSet<String>,
+    blocked: HashSet<String>,
+    reachable: HashSet<String>,
 }
 
 impl Evidence {
@@ -109,10 +112,21 @@ impl Evidence {
         };
         !self.previews.contains(url)
             && !preview(url)
+            && !self.blocked.contains(url)
+            && Url::parse(url)
+                .ok()
+                .and_then(|parsed| parsed.host_str().map(str::to_owned))
+                .is_none_or(|host| !self.blocked_hosts.contains(&host))
             && self
                 .durations
                 .get(url)
                 .is_none_or(|&n| u128::from(n) * 4 >= u128::from(self.expected) * 3)
+    }
+
+    pub(super) fn reachable(&self, release: &Release) -> bool {
+        release
+            .direct_url()
+            .is_some_and(|url| self.reachable.contains(url) || self.durations.contains_key(url))
     }
 
     pub(super) fn measured(&self, release: &Release) -> bool {
@@ -122,6 +136,15 @@ impl Evidence {
     }
 
     pub(super) async fn inspect(&mut self, releases: &[Release]) {
+        let Ok(client) = crate::net::http_client_builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(3))
+            .build()
+        else {
+            return;
+        };
+        let client = &client;
+
         // Multiple advertised heights often share one MPD. Bound both work and latency.
         let mut seen = HashSet::new();
         let manifests: Vec<_> = releases
@@ -131,17 +154,6 @@ impl Evidence {
             .filter(|m| allowed_manifest(&m.resolver_url) && seen.insert(&m.resolver_url))
             .take(4)
             .collect();
-        if manifests.is_empty() {
-            return;
-        }
-        let Ok(client) = crate::net::http_client_builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(Duration::from_secs(3))
-            .build()
-        else {
-            return;
-        };
-        let client = &client;
         let checks = manifests
             .into_iter()
             .map(|m| async move { (m, read_manifest(client, m).await) });
@@ -151,16 +163,77 @@ impl Evidence {
                 self.expected = self.expected.max(n);
             }
         }
+
+        // A CDN can rate-limit one host (nginx 429) while another MovieBox host
+        // still serves the episode. One tiny ranged read per host lets us drop
+        // throttled mirrors before the player or downloader ever hits them.
+        let mut hosts = HashSet::new();
+        let direct: Vec<_> = releases
+            .iter()
+            .filter(|r| self.usable(r))
+            .filter_map(|r| r.mirrors.first())
+            .filter(|m| allowed_media(&m.resolver_url))
+            .filter(|m| {
+                Url::parse(&m.resolver_url)
+                    .ok()
+                    .and_then(|url| url.host_str().map(str::to_owned))
+                    .is_some_and(|host| hosts.insert(host))
+            })
+            .take(4)
+            .collect();
+        let probes = direct
+            .into_iter()
+            .map(|m| async move { (m, probe_mp4(client, m).await) });
+        for (mirror, ok) in futures::future::join_all(probes).await {
+            if ok {
+                self.reachable.insert(mirror.resolver_url.clone());
+            } else if let Some(host) = media_host(&mirror.resolver_url) {
+                self.blocked.insert(mirror.resolver_url.clone());
+                self.blocked_hosts.insert(host);
+            }
+        }
     }
 }
 
+fn media_host(url: &str) -> Option<String> {
+    Url::parse(url).ok()?.host_str().map(str::to_owned)
+}
+
+/// One-byte range probe: 206/200 means the CDN is serving this host, 429/403
+/// means it is throttling or blocking us and every mirror on the host is dead.
+async fn probe_mp4(client: &reqwest::Client, mirror: &SourceMirror) -> bool {
+    let mut request = client
+        .get(&mirror.resolver_url)
+        .header("Range", "bytes=0-0");
+    for (name, value) in &mirror.headers {
+        request = request.header(name.as_str(), value);
+    }
+    let Ok(response) = request.send().await else {
+        return true; // network hiccup should not discard an otherwise valid source
+    };
+    response.status().is_success()
+        || response.status() == reqwest::StatusCode::RANGE_NOT_SATISFIABLE
+}
+
 fn allowed_manifest(url: &str) -> bool {
+    allowed_media(url)
+        && url
+            .to_ascii_lowercase()
+            .split(['?', '#'])
+            .next()
+            .is_some_and(|p| p.ends_with(".mpd"))
+}
+
+fn allowed_media(url: &str) -> bool {
     Url::parse(url).is_ok_and(|u| {
         u.scheme() == "https"
             && u.port().is_none()
             && u.host_str()
                 .is_some_and(|h| h.ends_with(".hakunaymatata.com"))
-            && u.path().to_ascii_lowercase().ends_with(".mpd")
+            && {
+                let path = u.path().to_ascii_lowercase();
+                path.ends_with(".mpd") || path.ends_with(".mp4")
+            }
     })
 }
 
@@ -322,6 +395,36 @@ mod tests {
             "https://a.hakunaymatata.com/a.mp4",
         ] {
             assert!(!allowed_manifest(link));
+        }
+    }
+
+    #[test]
+    fn blocked_host_drops_every_mirror_on_it() {
+        let fast = release("https://bcdnxw.hakunaymatata.com/full.mp4?sign=1");
+        let other = release("https://bcdnt.hakunaymatata.com/full.mp4?sign=2");
+        let mut evidence = Evidence::default();
+        evidence
+            .blocked_hosts
+            .insert("bcdnxw.hakunaymatata.com".into());
+        assert!(!evidence.usable(&fast));
+        assert!(evidence.usable(&other));
+    }
+
+    #[test]
+    fn probe_only_allows_moviebox_https_media() {
+        assert!(allowed_media(
+            "https://bcdnxw.hakunaymatata.com/a.mp4?sign=x"
+        ));
+        assert!(allowed_media(
+            "https://bcdnt.hakunaymatata.com/a.mpd?sign=x"
+        ));
+        for link in [
+            "http://bcdnxw.hakunaymatata.com/a.mp4",
+            "https://bcdnxw.hakunaymatata.com.evil.test/a.mp4",
+            "https://example.com/a.mp4",
+            "https://bcdnxw.hakunaymatata.com/a.m3u8",
+        ] {
+            assert!(!allowed_media(link));
         }
     }
 }

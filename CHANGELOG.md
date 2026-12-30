@@ -16,6 +16,7 @@
 - Resume or combine HTTP ranges only when every response confirms the same strong ETag.
 - Fall back to the MovieBox TV BFF (`/wefeed-tv-bff/subject/play-info/v2`) and the website player API with browser-like headers when the mobile API serves a `/preview/` clip, a 15-minute cap or a placeholder notice, restoring full-length 1080p/4K direct MP4s.
 - Send `CloudFront-Viewer-Address: 0.0.0.0:443` on signed MovieBox requests and retry with stock headers on 403.
+- Probe MovieBox CDN hosts with a one-byte ranged read and drop throttled (HTTP 429/403) mirrors so working TV BFF links are selected instead of dead H5 links.
 
 ## [0.1.31] - 2026-10-26
 
