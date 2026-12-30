@@ -269,6 +269,24 @@ impl crate::providers::ReleaseProvider for client::MovieBoxClient {
             }
         }
 
+        // Present the same viewer address that unlocked the API on
+        // CloudFront-fronted media hosts too.
+        if let Some(viewer) = self.preferred_viewer_address() {
+            for release in &mut releases {
+                for mirror in &mut release.mirrors {
+                    if !mirror
+                        .headers
+                        .iter()
+                        .any(|(name, _)| name.eq_ignore_ascii_case("cloudfront-viewer-address"))
+                    {
+                        mirror
+                            .headers
+                            .push(("CloudFront-Viewer-Address".to_string(), viewer.clone()));
+                    }
+                }
+            }
+        }
+
         evidence.inspect(&releases).await;
         let listed = releases.len();
         releases.retain(|release| evidence.usable(release) && evidence.supports_quality(release));

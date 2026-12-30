@@ -31,9 +31,13 @@ const H5_MOVIES_PATH: &str = "/movies/";
 const H5_PLAY_PATH: &str = "/wefeed-h5-bff/web/subject/play";
 const H5_BROWSER_VERSION: &str = "159";
 const H5_BROWSER_UA: &str = "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Mobile Safari/537.36";
+const H5_PUBLISHED_HEADERS_URL: &str = "https://raw.githubusercontent.com/hxreborn/morphe-patches/moviebox-headers/moviebox-headers.json";
+const H5_HEADERS_TTL: std::time::Duration = std::time::Duration::from_secs(10 * 60);
 const H5_PLAYER_HEADERS: &[(&str, &str)] = &[
     ("x-fetc-url", "h5sec\u{a0}"),
     ("x-fetch-thief", "everyday\u{a0}"),
+    ("x-fetch-thief1", "everyday1\u{a0}"),
+    ("x-play-query", "seep=all"),
 ];
 
 /// The TV backend issues full-length direct MP4s even when the mobile backend
@@ -72,6 +76,7 @@ pub struct MovieBoxClient {
     tv_init_lock: Arc<tokio::sync::Mutex<()>>,
     profiles: Arc<RwLock<ProfileState>>,
     identity: Arc<RwLock<(String, String)>>,
+    site_headers: Arc<RwLock<Option<(std::time::Instant, Vec<(String, String)>)>>>,
     active_base_idx: Arc<AtomicUsize>,
     user_agent: String,
     tv_client_info: String,
@@ -104,6 +109,58 @@ fn tv_client_info() -> String {
         hex(4),
         hex(12)
     )
+}
+
+fn default_site_headers() -> Vec<(String, String)> {
+    H5_PLAYER_HEADERS
+        .iter()
+        .map(|(name, value)| ((*name).to_string(), (*value).to_string()))
+        .collect()
+}
+
+/// Parses `x-*` headers from the published website-header config, ignoring
+/// anything outside the strict name/value shape.
+fn parse_site_headers(map: &serde_json::Map<String, Value>) -> Vec<(String, String)> {
+    let mut headers = Vec::new();
+    for (name, value) in map {
+        let Some(value) = value.as_str() else {
+            continue;
+        };
+        let valid_name = name.len() <= 41
+            && name.starts_with("x-")
+            && name[2..]
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
+        let valid_value = value.chars().count() <= 200
+            && value
+                .chars()
+                .all(|c| (c >= '\x20' && c <= '\x7e') || c == '\u{a0}');
+        if valid_name && valid_value {
+            headers.push((name.clone(), value.to_string()));
+        }
+        if headers.len() >= 10 {
+            break;
+        }
+    }
+    if headers.is_empty() {
+        default_site_headers()
+    } else {
+        headers
+    }
+}
+
+fn site_play_query(headers: &[(String, String)]) -> String {
+    headers
+        .iter()
+        .find(|(name, _)| name == "x-play-query")
+        .and_then(|(_, value)| {
+            (value.len() <= 200
+                && value
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"_.%=&-".contains(&b)))
+            .then(|| format!("&{value}"))
+        })
+        .unwrap_or_default()
 }
 
 fn h5_answer_refused(json: &Value) -> bool {
@@ -163,6 +220,7 @@ impl MovieBoxClient {
             tv_init_lock: Arc::new(tokio::sync::Mutex::new(())),
             profiles: Arc::new(RwLock::new(ProfileState::default())),
             identity: Arc::new(RwLock::new((user_agent.clone(), client_info.clone()))),
+            site_headers: Arc::new(RwLock::new(None)),
             active_base_idx: Arc::new(AtomicUsize::new(0)),
             user_agent,
             tv_client_info,
@@ -319,17 +377,22 @@ impl MovieBoxClient {
         detail_slug: &str,
     ) -> Result<Value, ScraperError> {
         let referer = h5_page(detail_slug);
-        let player_url = format!(
-            "{H5_HOST}{H5_PLAY_PATH}?subjectId={subject_id}&se={season}&ep={episode}\
-             &detailPath={detail_slug}&streamSignType=1"
+        let site_headers = self.site_headers().await;
+        let play_query = site_play_query(&site_headers);
+        let base_url = format!(
+            "{H5_HOST}{H5_PLAY_PATH}?subjectId={subject_id}&se={season}&ep={episode}{play_query}"
         );
-        let required_url =
-            format!("{H5_HOST}{H5_PLAY_PATH}?subjectId={subject_id}&se={season}&ep={episode}");
+        let player_url = format!("{base_url}&detailPath={detail_slug}&streamSignType=1");
 
-        let mut data = match self.get_h5_response(&player_url, &referer, true).await {
+        let mut data = match self
+            .get_h5_response(&player_url, &referer, true, &site_headers)
+            .await
+        {
             Ok(json) if !h5_answer_refused(&json) => json,
             Ok(_) | Err(ScraperError::ApiStatus(401 | 403)) => {
-                let fallback = self.get_h5_response(&required_url, &referer, false).await?;
+                let fallback = self
+                    .get_h5_response(&base_url, &referer, false, &site_headers)
+                    .await?;
                 if h5_answer_refused(&fallback) {
                     return Err(ScraperError::ApiStatus(403));
                 }
@@ -345,11 +408,47 @@ impl MovieBoxClient {
         Ok(data)
     }
 
+    /// Current website-player headers. The published set is refreshed at most
+    /// once every 10 minutes; the built-in defaults match the 30/12/2026 site.
+    async fn site_headers(&self) -> Vec<(String, String)> {
+        {
+            let cache = self.site_headers.read().unwrap_or_else(|e| e.into_inner());
+            if let Some((fetched_at, headers)) = cache.as_ref()
+                && fetched_at.elapsed() < H5_HEADERS_TTL
+            {
+                return headers.clone();
+            }
+        }
+        let fetched = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            self.client
+                .get(H5_PUBLISHED_HEADERS_URL)
+                .header(reqwest::header::ACCEPT, "*/*")
+                .send(),
+        )
+        .await
+        .ok()
+        .and_then(Result::ok);
+        let headers = match fetched {
+            Some(response) if response.status().is_success() => {
+                match response.json::<Value>().await {
+                    Ok(Value::Object(map)) => parse_site_headers(&map),
+                    _ => default_site_headers(),
+                }
+            }
+            _ => default_site_headers(),
+        };
+        *self.site_headers.write().unwrap_or_else(|e| e.into_inner()) =
+            Some((std::time::Instant::now(), headers.clone()));
+        headers
+    }
+
     async fn get_h5_response(
         &self,
         url: &str,
         referer: &str,
         player_headers: bool,
+        site_headers: &[(String, String)],
     ) -> Result<Value, ScraperError> {
         let mut request = self
             .client
@@ -365,8 +464,8 @@ impl MovieBoxClient {
             .header(reqwest::header::REFERER, referer)
             .header(reqwest::header::ACCEPT, "application/json")
             .header("X-Client-Info", r#"{"timezone":"UTC"}"#);
-        for (name, value) in H5_PLAYER_HEADERS {
-            request = request.header(*name, *value);
+        for (name, value) in site_headers {
+            request = request.header(name.as_str(), value.as_str());
         }
         if player_headers {
             request = request
@@ -621,6 +720,17 @@ impl MovieBoxClient {
             .record_links(profile);
     }
 
+    /// Viewer address of the profile that currently answers, for media
+    /// requests to CloudFront-fronted MovieBox CDNs.
+    pub(super) fn preferred_viewer_address(&self) -> Option<String> {
+        self.profiles
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .attempt_order()
+            .first()
+            .and_then(|profile| profile.viewer_address())
+    }
+
     pub(super) fn record_link_refusal(&self, profile: LinkProfile) {
         self.profiles
             .write()
@@ -862,6 +972,22 @@ mod tests {
         .expect("valid client info");
         assert_eq!(sent["sp_code"], "");
         assert!(sent["X-Client-Build"].is_string());
+    }
+
+    #[test]
+    fn parses_published_site_headers_and_play_query() {
+        let mut map = serde_json::Map::new();
+        map.insert(
+            "x-fetch-thief1".into(),
+            Value::String("everyday1\u{a0}".into()),
+        );
+        map.insert("x-play-query".into(), Value::String("seep=all".into()));
+        map.insert("User-Agent".into(), Value::String("ignored".into()));
+        let headers = parse_site_headers(&map);
+        assert_eq!(headers.len(), 2);
+        assert_eq!(site_play_query(&headers), "&seep=all");
+        assert_eq!(site_play_query(&default_site_headers()), "&seep=all");
+        assert!(parse_site_headers(&serde_json::Map::new()).len() >= 3);
     }
 
     #[test]
