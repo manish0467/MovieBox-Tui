@@ -4,7 +4,9 @@ use crate::providers::models::{
 };
 use reqwest::Url;
 
-const DEFAULT_BASE_URL: &str = "https://4khdhub.one/";
+/// `4khdhub.one` now 302-redirects here; using the canonical host directly
+/// avoids an extra Cloudflare hop that intermittently resets connections.
+const DEFAULT_BASE_URL: &str = "https://4khdhub.lol/";
 const BROWSER_UA: &str = crate::net::DEFAULT_BROWSER_USER_AGENT;
 
 #[derive(thiserror::Error, Debug)]
@@ -395,8 +397,27 @@ impl FourKHdHubClient {
     }
 
     async fn fetch_text(&self, url: Url) -> Result<String, FourKHdHubError> {
-        let response = self.client.get(url).send().await?.error_for_status()?;
-        Ok(response.text().await?)
+        let mut last_error = None;
+        for attempt in 0..3 {
+            match self.client.get(url.clone()).send().await {
+                Ok(response) => return Ok(response.error_for_status()?.text().await?),
+                Err(error) if attempt < 2 => {
+                    log::warn!(
+                        "4khdhub transient connection error (attempt {}): {error}",
+                        attempt + 1
+                    );
+                    last_error = Some(error);
+                    tokio::time::sleep(std::time::Duration::from_millis(
+                        250 * (attempt as u64 + 1),
+                    ))
+                    .await;
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Err(last_error
+            .expect("retry loop always records an error")
+            .into())
     }
 
     fn provider_url(&self, id: &str) -> Result<Url, FourKHdHubError> {
@@ -484,5 +505,39 @@ mod tests {
         assert_eq!(candidates[0].2, "https://pixeldrain.dev/seekable.mkv");
         assert_eq!(candidates[1].2, "https://r2.dev/unseekable.mkv");
         assert_eq!(candidates[2].2, "https://workers.dev/quota.mkv");
+    }
+
+    #[tokio::test]
+    async fn fetch_text_retries_transient_connection_resets() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let server = tokio::spawn(async move {
+            for attempt in 0..3 {
+                let (mut stream, _) = listener.accept().await.expect("accept");
+                if attempt < 2 {
+                    drop(stream); // connection reset before any response
+                    continue;
+                }
+                let mut buf = [0_u8; 1024];
+                let _ = stream.read(&mut buf).await;
+                stream
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                    )
+                    .await
+                    .expect("write");
+            }
+        });
+        let client = FourKHdHubClient {
+            client: build_client(),
+            base_url: Url::parse(&format!("http://127.0.0.1:{port}/")).expect("url"),
+            page_cache: std::sync::Arc::new(std::sync::Mutex::new(None)),
+        };
+        let url = client.provider_url("search?s=dune").expect("url");
+        assert_eq!(client.fetch_text(url).await.expect("retried"), "ok");
+        server.await.expect("server");
     }
 }
