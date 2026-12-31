@@ -21,6 +21,7 @@
 - Rotate MovieBox link profiles (withheld address and NL/DE/ES CloudFront viewer addresses, cleared carrier code) with cooldowns and guest-session recovery so ISP-blocked connections such as Jio get full-length streams instead of 15-minute previews.
 - Verify DASH representation heights in probed manifests so advertised `resolutions` strings cannot mask higher-quality direct sources.
 - Send the 30/12/2026 website-player headers (`x-fetch-thief1`, `x-play-query=seep=all`) with best-effort live refresh from the published header config, and attach the winning link profile's viewer address to media requests.
+- Use `4khdhub.lol` directly (the canonical host that `4khdhub.one` redirects to) and retry transient 4KHDHub connection resets before giving up.
 
 ## [0.1.31] - 2026-10-26
 
